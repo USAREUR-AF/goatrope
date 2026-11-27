@@ -252,7 +252,11 @@ pub fn to_schema1(doc: &Table, path: &str) -> R<(Table, Vec<String>)> {
         } else if from_has("peer") || from_has("link") {
             // a relay rule
             let l2r = from_has("link");
-            only(from, &format!("{w}.from"), if l2r { &["link", "protocol", "port"] } else { &["peer", "via", "protocol", "port"] })?;
+            only(
+                from,
+                &format!("{w}.from"),
+                if l2r { &["link", "group", "protocol", "port"] } else { &["peer", "via", "protocol", "port"] },
+            )?;
             let t = to_t.ok_or_else(|| ConfigError(format!("{w}.to is a table")))?;
             let protocol = s(from, "protocol", &format!("{w}.from"))?.to_string();
             let port =
@@ -264,7 +268,13 @@ pub fn to_schema1(doc: &Table, path: &str) -> R<(Table, Vec<String>)> {
             if l2r {
                 only(t, &format!("{w}.to"), &["peer", "via", "port"])?;
                 check_via(t, &w, &transport)?;
-                if replies == Some(false) {
+                // a group rule (from.group) sends one copy to every listed peer and takes no replies
+                if let Some(g) = from.get("group") {
+                    if replies != Some(false) {
+                        return err(format!("{w}: a flow from a group on the link takes no replies; declare replies = false"));
+                    }
+                    a.insert("group".into(), g.clone());
+                } else if replies == Some(false) {
                     return err(format!("{w}: a rule from the link always takes the peer's replies; replies = false is not built"));
                 }
                 a.insert("direction".into(), Value::String("link-to-remote".into()));
@@ -272,7 +282,9 @@ pub fn to_schema1(doc: &Table, path: &str) -> R<(Table, Vec<String>)> {
                 a.insert("remote_port".into(), t.get("port").cloned().ok_or_else(|| ConfigError(format!("{w}.to.port is required")))?);
                 a.insert("sources".into(), list_of(&from["link"]));
             } else {
-                only(t, &format!("{w}.to"), &["link", "port"])?;
+                // a multicast `link` is a group on the link, sent with `ttl`
+                only(t, &format!("{w}.to"), &["link", "port", "ttl"])?;
+                copy(t, &mut a, &["ttl"]);
                 check_via(from, &format!("{w}.from"), &transport)?;
                 let replies = replies.unwrap_or(protocol == "tcp");
                 if protocol == "tcp" && !replies {
@@ -706,11 +718,17 @@ pub fn print(cfg: &Config) -> String {
             let f = m.flow(&name);
             flow_head(&mut o, &name);
             if rule.link_initiated() {
-                o.push_str(&format!(
-                    "from = {}\n",
-                    it(&[("link", strs(&rule.sources)), ("protocol", st(&rule.protocol)), ("port", int(rule.listen_port))])
-                ));
-                o.push_str(&format!("to = {}\n", it(&[("peer", st(&rule.remote)), ("via", st(tname)), ("port", int(rule.remote_port))])));
+                let mut from = vec![("link", strs(&rule.sources))];
+                if !rule.group.is_empty() {
+                    from.push(("group", st(&rule.group)));
+                }
+                from.extend([("protocol", st(&rule.protocol)), ("port", int(rule.listen_port))]);
+                o.push_str(&format!("from = {}\n", it(&from)));
+                let peer = if rule.group.is_empty() { st(&rule.remote) } else { strs(&rule.remotes) };
+                o.push_str(&format!("to = {}\n", it(&[("peer", peer), ("via", st(tname)), ("port", int(rule.remote_port))])));
+                if !rule.group.is_empty() {
+                    o.push_str("replies = false\n");
+                }
             } else {
                 o.push_str(&format!(
                     "from = {}\n",
@@ -721,7 +739,11 @@ pub fn print(cfg: &Config) -> String {
                         ("port", int(rule.listen_port))
                     ])
                 ));
-                o.push_str(&format!("to = {}\n", it(&[("link", st(&rule.target)), ("port", int(rule.target_port))])));
+                let mut to = vec![("link", st(&rule.target)), ("port", int(rule.target_port))];
+                if rule.multicast() {
+                    to.push(("ttl", int(rule.ttl)));
+                }
+                o.push_str(&format!("to = {}\n", it(&to)));
                 if rule.protocol == "udp" {
                     o.push_str(&format!("replies = {}\n", rule.direction == "both"));
                 }

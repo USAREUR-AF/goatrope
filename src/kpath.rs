@@ -736,7 +736,10 @@ pub fn eligible(r: &Relay) -> Vec<(Ipv4Addr, u16, Ipv4Addr, u16)> {
 /// saw leave, and a kernel-path datagram never passes conntrack.
 pub fn carries(r: &Relay, rule: &RelayRule) -> bool {
     let v4 = |a: &str| a.parse::<Ipv4Addr>().is_ok();
+    // a multicast target is sent by the relay's socket, which sets its TTL and the link interface
+    let group = rule.target.parse::<Ipv4Addr>().is_ok_and(|a| a.is_multicast());
     r.kernel_path
+        && !group
         && rule.protocol == "udp"
         && rule.direction == "remote-to-link"
         && rule.link_address.is_none()
