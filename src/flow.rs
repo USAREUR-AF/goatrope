@@ -130,6 +130,10 @@ pub struct Limits {
     pub max_connections: Option<usize>,
     /// UDP relay: each socket's receive buffer, KiB
     pub receive_buffer_kb: Option<usize>,
+    /// capture: the ring of frame slots the kernel fills, MiB
+    pub capture_mb: Option<usize>,
+    /// capture: messages each destination's queue holds; past that its messages are dropped, counted
+    pub queue: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -423,7 +427,7 @@ pub fn from_config(cfg: &Config) -> Model {
             transform: s.convert.clone().map(Transform::Convert).unwrap_or(Transform::None),
             carriage: Carriage::Capture,
             replies: false,
-            limits: Limits::default(),
+            limits: Limits { capture_mb: Some(s.capture_mb), queue: Some(crate::send::QUEUE), ..Limits::default() },
             accept: vec![],
         });
     }
@@ -565,9 +569,9 @@ pub fn rule_name(rule: &RelayRule) -> String {
 
 fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
     let limits = if rule.protocol == "tcp" {
-        Limits { max_connections: Some(rule.max_connections), receive_buffer_kb: None }
+        Limits { max_connections: Some(rule.max_connections), ..Limits::default() }
     } else {
-        Limits { max_connections: None, receive_buffer_kb: Some(rule.receive_buffer_kb) }
+        Limits { receive_buffer_kb: Some(rule.receive_buffer_kb), ..Limits::default() }
     };
     let own = r.link_address.split('/').next().unwrap_or_default().to_string();
     let kernel = crate::kpath::carries(r, rule);
@@ -742,7 +746,22 @@ files = 4
             assert_eq!(matches!(f.transform, Transform::Convert(_)), s.convert.is_some());
             assert_eq!(f.carriage, Carriage::Capture);
             assert!(!f.replies);
+            assert_eq!(f.limits, Limits { capture_mb: Some(s.capture_mb), queue: Some(crate::send::QUEUE), ..Limits::default() });
         }
+    }
+
+    #[test]
+    fn a_sends_capture_ring_and_queue_are_its_limits() {
+        let text = format!(
+            "{INLINE}\n[[send]]\nname = \"a\"\nport = \"enxa\"\nmatch = {{ protocol = \"udp\", dst_port = 5000 }}\nto = [\"udp://192.0.2.10:9000\"]\n"
+        );
+        let m = model(&text);
+        assert_eq!(m.flow("send-a").unwrap().limits.capture_mb, Some(config::DEFAULT_CAPTURE_MB as usize));
+        let m = model(&text.replace("port = \"enxa\"\n", "port = \"enxa\"\ncapture_mb = 64\n"));
+        let f = m.flow("send-a").unwrap();
+        assert_eq!(f.limits, Limits { capture_mb: Some(64), queue: Some(8192), ..Limits::default() });
+        // the other carriages have no capture ring
+        assert!(m.flows.iter().filter(|f| f.carriage != Carriage::Capture).all(|f| f.limits.capture_mb.is_none()));
     }
 
     const RELAY: &str = r#"schema = 1
@@ -788,7 +807,7 @@ allow = [
         let t = &m.flows[3];
         assert_eq!(t.filter, Filter::Protocol("tcp".into()));
         assert!(t.replies);
-        assert_eq!(t.limits, Limits { max_connections: Some(config::DEFAULT_MAX_CONNECTIONS as usize), receive_buffer_kb: None });
+        assert_eq!(t.limits, Limits { max_connections: Some(config::DEFAULT_MAX_CONNECTIONS as usize), ..Limits::default() });
         assert_eq!(m.flows[4].limits.max_connections, Some(16));
     }
 
