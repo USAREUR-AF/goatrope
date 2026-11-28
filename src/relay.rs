@@ -92,8 +92,9 @@ pub fn preflight(cfg: &Config) -> Result<(), RelayRefusal> {
     let fwd = forwarding(r);
     if !fwd.is_empty() {
         return refuse(format!(
-            "IP forwarding is on ({}): the kernel would route between the tunnel and the link, around the relay's allow rules. Turn it off for both interfaces (net.ipv4.conf.<if>.forwarding = 0, net.ipv6.conf.<if>.forwarding = 0); a machine that must route (Docker, a mesh router) cannot be the relay",
-            fwd.join(", ")
+            "IP forwarding is on ({}): the kernel would route between the tunnel and the link, around the relay's allow rules. Turn it off for both interfaces (net.ipv4.conf.<if>.forwarding = 0, net.ipv6.conf.<if>.forwarding = 0); a machine that must route (Docker, a mesh router) cannot be the relay{}",
+            fwd.join(", "),
+            default_note()
         ));
     }
     crate::relay_filter::preflight(r).map_err(RelayRefusal)?;
@@ -144,12 +145,50 @@ pub fn preflight(cfg: &Config) -> Result<(), RelayRefusal> {
 fn forwarding(r: &Relay) -> Vec<String> {
     let mut ifs = vec![r.remote_interface.clone(), r.link_interface.clone()];
     ifs.extend(crate::l2::interfaces(r)); // a lane bridges and never routes
-    let mut on: Vec<String> = ifs.iter().flat_map(|i| sys::forwarding(i).into_iter().map(move |fam| format!("{fam} on {i}"))).collect();
+    let defaults = forwarding_defaults();
+    let mut on: Vec<String> = ifs
+        .iter()
+        .flat_map(|i| {
+            let defaults = defaults.clone();
+            sys::forwarding(i).into_iter().map(move |fam| {
+                if defaults.contains(&fam) {
+                    format!("{fam} on {i}, as net.{fam}.conf.default.forwarding = 1")
+                } else {
+                    format!("{fam} on {i}")
+                }
+            })
+        })
+        .collect();
     if sys::read("/proc/sys/net/ipv6/conf/all/forwarding").as_deref() == Some("1") {
         // IPv6 forwards on the global setting, whatever each interface says
         on.push("ipv6 on all interfaces".to_string());
     }
     on
+}
+
+/// The families whose default forwarding is on (`net.<family>.conf.default.forwarding = 1`): every
+/// interface made later starts with forwarding on, a mesh client's interface after each restart
+/// included (NetBird keeps the value its interface is made with).
+fn forwarding_defaults() -> Vec<&'static str> {
+    ["ipv4", "ipv6"]
+        .into_iter()
+        .filter(|fam| sys::read(&format!("/proc/sys/net/{fam}/conf/default/forwarding")).as_deref() == Some("1"))
+        .collect()
+}
+
+/// What a forwarding refusal or stop adds when the host's default is on: the cause and the fix.
+/// goatrope does not change the default itself: it applies to every interface made later, Docker's
+/// and other tools' included, which is the operator's decision for the host.
+fn default_note() -> String {
+    let on = forwarding_defaults();
+    if on.is_empty() {
+        return String::new();
+    }
+    let keys: Vec<String> = on.iter().map(|f| format!("net.{f}.conf.default.forwarding = 1")).collect();
+    format!(
+        ". {} on this host: every interface made later starts with forwarding on, so a mesh client's interface comes back with it on after each restart. Set net.ipv4.conf.default.forwarding = 0 and net.ipv6.conf.default.forwarding = 0 (goatrope does not change the host's default)",
+        keys.join(" and ")
+    )
 }
 
 /// addr:port as a sockaddr for bind(2) and connect(2).
@@ -953,7 +992,7 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
             let fwd = forwarding(r);
             if !fwd.is_empty() {
                 crate::l2::close_all();
-                stopping(format!("goatrope relay: stopping: IP forwarding was turned on ({})", fwd.join(", ")));
+                stopping(format!("goatrope relay: stopping: IP forwarding was turned on ({}){}", fwd.join(", "), default_note()));
                 return Ok(crate::EXIT_ERROR);
             }
             // an interface gone or made again under a new index: the sockets on it receive nothing. Stop; the
@@ -1524,6 +1563,15 @@ pub fn check(cfg: &Config) -> Vec<Item> {
         None => (Some(false), "absent".to_string()),
     };
     item(&mut items, "relay-health", want, format!("written in the last {STALE_S:.0} s"), have);
+    // a relay requirement: an interface made later (a mesh client's, after a restart) starts with the default
+    let on = forwarding_defaults();
+    item(
+        &mut items,
+        "relay-forwarding-default",
+        Some(on.is_empty()),
+        "0 for ipv4 and ipv6 (net.ipv4.conf.default.forwarding, net.ipv6.conf.default.forwarding)",
+        if on.is_empty() { "0 for ipv4 and ipv6".to_string() } else { format!("1 for {}", on.join(" and ")) },
+    );
     let health = read_health();
     if let Some((v, _)) = &health {
         let (ok, have) = interfaces_state(v, cfg.relay.as_ref().unwrap());
