@@ -608,6 +608,33 @@ fn wait_interfaces(r: &Relay, records: &mut FlowRecords) -> Option<i32> {
 /// The reassembly counters when the relay started; relay.health reports what happened since.
 static REASM_AT_START: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
 
+/// Why the relay stopped, said once by `stopping` and written to relay.health by `run` (#46).
+static STOPPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Print why the relay stops, and keep it for relay.health.
+fn stopping(msg: String) {
+    eprintln!("{msg}");
+    if let Ok(mut g) = STOPPED.lock() {
+        *g = Some(msg.trim_start_matches("goatrope relay: stopping: ").to_string());
+    }
+}
+
+/// ("refused" or "stopped", why) when relay.health is the record of a relay that exited.
+fn exited(v: &serde_json::Value) -> Option<(&'static str, String)> {
+    ["refused", "stopped"].into_iter().find_map(|k| v[k].as_str().map(|w| (k, w.to_string())))
+}
+
+/// relay.health after the relay refused (exit 2) or stopped (exit 1): what `check` and `status` show,
+/// so the operator reads why without the journal.
+fn record_exit(kind: &str, why: &str) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    write_health(&format!(
+        "{{\"time\": {}, \"{kind}\": {}, \"rules\": [], \"proxies\": []}}",
+        json_float(now),
+        serde_json::Value::String(why.to_string())
+    ));
+}
+
 pub fn run(cfg: &Config) -> i32 {
     // first, so a stop request during start-up still ends in the loop, which removes what it added
     sys::catch_stop_signals();
@@ -615,6 +642,7 @@ pub fn run(cfg: &Config) -> i32 {
     // it: remove it before anything else, whatever this declaration says, or do not start
     if let Err(e) = kpath::detach_all() {
         eprintln!("goatrope relay: refused: {e}");
+        record_exit("refused", &e.to_string());
         return crate::EXIT_REFUSED;
     }
     let mut records = FlowRecords::new(cfg);
@@ -624,12 +652,20 @@ pub fn run(cfg: &Config) -> i32 {
     if let Err(e) = preflight(cfg) {
         eprintln!("goatrope relay: refused: {}", e.0);
         records.write_all(flow_health::Readiness::Refused, Some(format!("refused: {}", e.0)));
+        record_exit("refused", &e.0);
         return crate::EXIT_REFUSED;
     }
     match serve(cfg, &mut records) {
-        Ok(code) => code,
+        Ok(code) => {
+            if code == crate::EXIT_ERROR {
+                let why = STOPPED.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "stopped (exit 1)".into());
+                record_exit("stopped", &why);
+            }
+            code
+        }
         Err(e) => {
             eprintln!("goatrope relay: {e}");
+            record_exit("stopped", &e);
             crate::EXIT_ERROR
         }
     }
@@ -827,7 +863,7 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
             let fwd = forwarding(r);
             if !fwd.is_empty() {
                 crate::l2::close_all();
-                eprintln!("goatrope relay: stopping: IP forwarding was turned on ({})", fwd.join(", "));
+                stopping(format!("goatrope relay: stopping: IP forwarding was turned on ({})", fwd.join(", ")));
                 return Ok(crate::EXIT_ERROR);
             }
             // an interface gone or made again under a new index: the sockets on it receive nothing. Stop; the
@@ -837,15 +873,17 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
                     Some(n) if Some(n) == *was => {}
                     Some(n) => {
                         crate::l2::close_all();
-                        eprintln!(
+                        stopping(format!(
                             "goatrope relay: stopping: {name} was made again (index {} -> {n}); the service starts the relay again on it",
                             was.map(|w| w.to_string()).unwrap_or("none".into())
-                        );
+                        ));
                         return Ok(crate::EXIT_ERROR);
                     }
                     None => {
                         crate::l2::close_all();
-                        eprintln!("goatrope relay: stopping: {name} is gone; the service starts the relay again, and it waits for {name}");
+                        stopping(format!(
+                            "goatrope relay: stopping: {name} is gone; the service starts the relay again, and it waits for {name}"
+                        ));
                         return Ok(crate::EXIT_ERROR);
                     }
                 }
@@ -853,17 +891,21 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
             if r.transport == "boundary" {
                 let drift = boundary::check(r.boundary.as_ref().unwrap(), &r.remote_interface);
                 if !drift.is_empty() {
-                    eprintln!("goatrope relay: stopping: {} no longer matches the declaration: {}", r.remote_interface, drift.join("; "));
+                    stopping(format!(
+                        "goatrope relay: stopping: {} no longer matches the declaration: {}",
+                        r.remote_interface,
+                        drift.join("; ")
+                    ));
                     return Ok(crate::EXIT_ERROR);
                 }
             }
             if let Err(e) = crate::relay_filter::tick(r) {
                 crate::l2::close_all();
-                eprintln!("goatrope relay: stopping: {e}");
+                stopping(format!("goatrope relay: stopping: {e}"));
                 return Ok(crate::EXIT_ERROR);
             }
             if let Err(e) = crate::l2::tick(r) {
-                eprintln!("goatrope relay: stopping: {e}");
+                stopping(format!("goatrope relay: stopping: {e}"));
                 return Ok(crate::EXIT_ERROR);
             }
         }
@@ -1323,7 +1365,11 @@ pub fn check(cfg: &Config) -> Vec<Item> {
         return items;
     }
     let (want, have) = match read_health() {
-        Some((_, age)) => (Some(age <= STALE_S), format!("written {age:.1} s ago")),
+        Some((v, age)) => match exited(&v) {
+            // a refusal or a stop, with its reason: what the operator fixes, without the journal
+            Some((kind, why)) => (Some(false), format!("{kind} {age:.0} s ago: {why}")),
+            None => (Some(age <= STALE_S), format!("written {age:.1} s ago")),
+        },
         None => (Some(false), "absent".to_string()),
     };
     item(&mut items, "relay-health", want, format!("written in the last {STALE_S:.0} s"), have);
@@ -1375,6 +1421,10 @@ pub fn status(cfg: &Config) {
     println!("  relay  {} ({UNIT}), from {} to {} as {}", su::unit_active(UNIT), r.remote_interface, r.link_interface, r.link_address);
     let health = read_health();
     match &health {
+        Some((v, age)) if exited(v).is_some() => {
+            let (kind, why) = exited(v).unwrap();
+            println!("  relay  {kind} {age:.0} s ago: {why}");
+        }
         Some((_, age)) => println!("  relay  counters written {age:.1} s ago{}", if *age > STALE_S { " (stale)" } else { "" }),
         None => println!("  relay  no counters yet ({HEALTH} absent)"),
     }

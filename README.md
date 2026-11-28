@@ -257,7 +257,7 @@ watchdog setting. With a `[tap]` too, it installs both.
 | Property | What `check` reads |
 |---|---|
 | `goatrope-relay.service` is installed as rendered, enabled and active | `file:`, `enabled:` and `unit:` items |
-| the relay is running, not hung: it rewrites `/var/lib/goatrope/relay.health` every 2 s | `relay-health`: written in the last 10 s |
+| the relay is running, not hung: it rewrites `/var/lib/goatrope/relay.health` every 2 s | `relay-health`: written in the last 10 s. A relay that refused (exit 2) or stopped (exit 1) leaves the reason there, and the item shows it: `refused 12 s ago: IP forwarding is on (ipv4 on r0): ...`; `status` prints the same |
 | from the link, the machine admits only replies and the rules' ports (below) | `relay-link-filter`: the nft table is the one the relay installed from this declaration |
 | the link interface answers ARP only for its own addresses | `relay-arp:<if>:arp_ignore` 1 and `relay-arp:<if>:arp_announce` 2 |
 
