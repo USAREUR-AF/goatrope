@@ -7,7 +7,7 @@
   side, and translates every schema 1 table into flows with unique names. The roles still run
   from the tables; behavior is unchanged. The `declaration` fuzz target translates every
   declaration it accepts.
-- ADR 0007, Proposed: one flow model. The eight declaration tables become shorthands for a flow
+- ADR 0007, Accepted: one flow model. The eight declaration tables become shorthands for a flow
   (source, destination, filter, transform, carriage); schema 1 stays accepted through 1.x; `check`
   and `status` report per flow; each flow writes a health record with goat's link-health fields.
   Designed, not built.
