@@ -599,9 +599,22 @@ fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
         carriage: if kernel { Carriage::Kernel } else { Carriage::RelaySocket },
         replies,
         limits,
-        // netfilter does not see what the kernel path forwards; the declaration accepts that by name
-        accept: if kernel && r.kernel_path_bypasses_netfilter { vec!["kernel_path_bypasses_netfilter".into()] } else { vec![] },
+        accept: rule_accepts(r, rule, kernel),
     }
+}
+
+/// The risks a rule's flow carries because the declaration accepted them by name.
+fn rule_accepts(r: &Relay, rule: &RelayRule, kernel: bool) -> Vec<String> {
+    let mut accept = Vec::new();
+    // netfilter does not see what the kernel path forwards
+    if kernel && r.kernel_path_bypasses_netfilter {
+        accept.push("kernel_path_bypasses_netfilter".into());
+    }
+    // any machine behind the remote's routing WireGuard peer may send as the remote (#41)
+    if rule.accept_routed_remote {
+        accept.push("routed_remote".into());
+    }
+    accept
 }
 
 #[cfg(test)]
@@ -841,6 +854,20 @@ allow = [
         .expect("valid");
         cfg.relay.as_mut().unwrap().rules[0].link_address = Some("192.0.2.60".into());
         assert!(from_config(&cfg).flows.iter().all(|f| f.carriage != Carriage::Kernel));
+    }
+
+    #[test]
+    fn a_routed_remote_accepted_by_name_is_the_rules_acceptance() {
+        assert!(model(RELAY).flows.iter().all(|f| !f.accept.contains(&"routed_remote".to_string())));
+        let mut cfg = config::parse(RELAY, "t.toml").expect("valid");
+        cfg.relay.as_mut().unwrap().rules[0].accept_routed_remote = true;
+        let m = from_config(&cfg);
+        let name = rule_name(&cfg.relay.as_ref().unwrap().rules[0]);
+        for f in &m.flows {
+            let want: Vec<String> = if f.name == name { vec!["routed_remote".into()] } else { vec![] };
+            assert_eq!(f.accept, want, "{}", f.name);
+        }
+        assert!(m.flow(&name).unwrap().describe().ends_with("; accepted: routed_remote"));
     }
 
     #[test]

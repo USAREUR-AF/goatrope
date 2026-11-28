@@ -21,6 +21,11 @@
   over-UDP), so the remote mirror and the layer-2 lane cross a mesh policy that allows UDP but not
   every protocol. `check` reports each encapsulation and open port; install refuses when the `fou`
   module cannot be loaded. Namespace phases `mirror-udp` (with its collector steps) and `l2-udp`.
+- relay: a rule's or proxy's `remote`, or a lane's `peer`, whose WireGuard peer is allowed more than
+  that one address (a routing peer) is refused at start and stops a running relay, since any
+  machine behind that peer could send as it; `accept_routed_remote = true` on a rule accepts it,
+  and `status` marks it, and the rule's flow carries the acceptance `routed_remote` (in schema 2,
+  `accept = ["routed_remote"]` on the flow) (#41). Namespace phase `relay-routed`.
 - flow model, step 3 (ADR 0007): schema 2, the declaration written as flows (`[tap]` for the ports,
   `[transport.<name>]`, `[link]`, `[[flow]]`). A schema 2 file is translated into the schema 1
   tables and validated by the same code, and a refusal names its flow. `goatrope validate --flows`

@@ -249,6 +249,15 @@ interface and address. Everything else is dropped and counted. The rules and the
 | `both` | `udp` | as above | as above; and replies from the target only | as above, and the target's replies back to the remote | as above |
 | `link-to-remote` | `udp` or `tcp` | its link address, `listen_port` | the `sources` listed (the link is not authenticated, so the list is the control) | `remote`:`remote_port` through the remote interface; UDP replies go back to the sender | `remote`, `listen_port`, `remote_port`, `sources` |
 
+The remote is trusted by its source address because WireGuard binds a peer's allowed IPs to its
+key: that names one machine only when the remote's peer is allowed that one address. At start and
+every 2 s, the relay finds the WireGuard peer that holds each rule's `remote`, each proxy's
+`remote` and each lane's `peer` (the longest prefix), and refuses to start, or stops (exit 1),
+when its allowed IP is wider than a /32 or /128, as for a routing peer (a NetBird network route),
+behind which any machine could send as the remote. A rule that means it declares
+`accept_routed_remote = true`, and `status` marks it; a lane's peer has no such key. A remote no
+peer holds yet is not reported (the mesh client adds peers after its interface).
+
 TCP: the relay accepts a connection, opens one to the other side, and copies both ways until
 each side has closed; a side that closes only its sending half is passed on as a half-close.
 A connection it does not accept is closed at once and counted as denied. `max_connections`

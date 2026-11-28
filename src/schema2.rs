@@ -133,8 +133,10 @@ pub fn to_schema1(doc: &Table, path: &str) -> R<(Table, Vec<String>)> {
             Some(_) => return err(format!("{w}.accept is a list of names")),
         };
         for a in &accept {
-            if !["layer2", "kernel_path_bypasses_netfilter"].contains(&a.as_str()) {
-                return err(format!("{w}.accept: {a:?} is not an acceptance goatrope knows (layer2, kernel_path_bypasses_netfilter)"));
+            if !["layer2", "kernel_path_bypasses_netfilter", "routed_remote"].contains(&a.as_str()) {
+                return err(format!(
+                    "{w}.accept: {a:?} is not an acceptance goatrope knows (layer2, kernel_path_bypasses_netfilter, routed_remote)"
+                ));
             }
         }
         let filter = f.get("filter").map(|v| tbl(v, &format!("{w}.filter"))).transpose()?;
@@ -298,6 +300,9 @@ pub fn to_schema1(doc: &Table, path: &str) -> R<(Table, Vec<String>)> {
             }
             if accept.iter().any(|x| x == "kernel_path_bypasses_netfilter") {
                 bypass.push(name.clone());
+            }
+            if accept.iter().any(|x| x == "routed_remote") {
+                a.insert("accept_routed_remote".into(), Value::Boolean(true));
             }
             if let Some(ft) = filter {
                 only(ft, &format!("{w}.filter"), &[])?;
@@ -729,11 +734,19 @@ pub fn print(cfg: &Config) -> String {
             } else {
                 o.push_str(&format!("receive_buffer_kb = {}\n", rule.receive_buffer_kb));
             }
-            if f.is_some_and(|f| f.carriage == flow::Carriage::Kernel) {
+            let kernel = f.is_some_and(|f| f.carriage == flow::Carriage::Kernel);
+            if kernel {
                 o.push_str("carry = \"kernel\"\n");
-                if r.kernel_path_bypasses_netfilter {
-                    o.push_str("accept = [\"kernel_path_bypasses_netfilter\"]\n");
-                }
+            }
+            let mut accept = Vec::new();
+            if kernel && r.kernel_path_bypasses_netfilter {
+                accept.push("kernel_path_bypasses_netfilter".to_string());
+            }
+            if rule.accept_routed_remote {
+                accept.push("routed_remote".to_string());
+            }
+            if !accept.is_empty() {
+                o.push_str(&format!("accept = {}\n", lit(&strs(&accept))));
             }
         }
         for l in &r.l2 {
@@ -803,6 +816,20 @@ filter = { ethertypes = ["0x0806", "0x0800"], macs = ["02:00:00:00:b0:01"] }
 replies = true
 accept = ["layer2"]
 "#;
+
+    #[test]
+    fn a_routed_remote_is_accepted_by_name_and_prints_back() {
+        let text = S2.replace("replies = true\n\n[[flow]]", "replies = true\naccept = [\"routed_remote\"]\n\n[[flow]]");
+        let c = config::parse(&text, "s2.toml").unwrap();
+        assert!(c.relay.as_ref().unwrap().rules[0].accept_routed_remote);
+        let m = flow::from_config(&c);
+        assert_eq!(m.flow("relay-udp-40000").unwrap().accept, ["routed_remote"]);
+        assert!(print(&c).contains("accept = [\"routed_remote\"]"));
+        let b = config::parse(&print(&c), "s2.toml").unwrap();
+        assert_eq!(flow::from_config(&b).flows, m.flows);
+        // without it the rule does not accept a routed remote
+        assert!(!config::parse(S2, "s2.toml").unwrap().relay.unwrap().rules[0].accept_routed_remote);
+    }
 
     #[test]
     fn a_schema_2_file_runs_as_its_schema_1_tables() {
