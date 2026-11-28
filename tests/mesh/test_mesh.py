@@ -323,6 +323,83 @@ def phase_relay() -> None:
     _ = out
 
 
+# ---------------------------------------------------------------- relay: the kernel path (ADR 0006) under NetBird's rules
+
+def set_policy_udp_elsewhere() -> float | None:
+    """The same peers, TCP, and UDP to port 9 only: the relay's UDP rule ports are not allowed."""
+    if not POLICY_ORIG:
+        POLICY_ORIG.append(next(p for p in nb("GET", "/api/policies") if p.get("enabled")))
+    orig = POLICY_ORIG[0]
+    groups = [g["id"] if isinstance(g, dict) else g for g in orig["rules"][0]["sources"]]
+    rules = [{"name": "lab udp 9", "enabled": True, "action": "accept", "bidirectional": True, "protocol": "udp",
+              "ports": ["9"], "sources": groups, "destinations": groups},
+             {"name": "lab tcp", "enabled": True, "action": "accept", "bidirectional": True, "protocol": "tcp",
+              "sources": groups, "destinations": groups}]
+    nb("PUT", f"/api/policies/{orig['id']}", {"name": orig["name"], "description": orig.get("description", ""),
+                                               "enabled": True, "rules": rules})
+    t = wait_for(lambda: acl(T.sh) == "narrow" and acl(b) == "narrow", 90, 1)
+    for run in (T.sh, b):
+        run("conntrack -F", check=False)
+    return t
+
+
+def phase_kernel() -> None:
+    """kernel_path = true on wt0: NetBird's nftables rules make the relay refuse it unless the declaration accepts the
+    bypass by name; accepted, the kernel forwards, and NetBird's input filter no longer sees those datagrams."""
+    topo_link()
+    log = f"{T.WORK}/mesh-rx.jsonl"
+    open(log, "w").close()
+    srv = tool_a("linkhost", "serve-udp", "192.0.2.2", "7002", log, bg=True)
+    # the kernel path carries IPv4 UDP remote-to-link rules (ADR 0006)
+    rule = f'  {{ direction = "remote-to-link", protocol = "udp", remote = "{B_IP}", listen_port = 7002, target = "192.0.2.2", target_port = 7002 }},'
+    # 1. kernel_path alone: refused at start, with the reason
+    T.write_cfg(relay_decl(rule, "kernel_path = true\n"))
+    relay = start_relay()
+    time.sleep(1)
+    out = stop_relay(relay) if relay.poll() is None else relay.communicate()[0]
+    refused = relay.returncode not in (None, 0, -15) and "kernel_path_bypasses_netfilter" in out
+    why = next((ln for ln in out.splitlines() if "kernel_path" in ln), out.strip()[-300:])
+    T.result(refused, "mesh kernel path: with NetBird's rules on wt0 the relay refuses kernel_path without the bypass accepted",
+             f"exit {relay.returncode}: {why[:400]}")
+    # 2. the bypass accepted by name: the kernel forwards
+    T.write_cfg(relay_decl(rule, "kernel_path = true\nkernel_path_bypasses_netfilter = true\n"))
+    relay = start_relay()
+    time.sleep(1)
+    tool_b("udp", B_IP, A_IP, "7002", "50", "kboth", WT)
+    time.sleep(2.5)
+    row = rule_row(7002)
+    out = stop_relay(relay)
+    got = received(log, "kboth")
+    T.result(len(got) == 50 and all(x[2] == "192.0.2.50" for x in got),
+             "mesh kernel path: datagrams from the remote reach the target from the relay's address",
+             f"{len(got)} of 50; relay: {next((ln for ln in out.splitlines() if 'kernel path' in ln), '')[:200]}")
+    T.result(bool(row.get("kernel_path")) and row.get("kernel_to_link", 0) >= 45 and row.get("kernel_failed", 0) == 0,
+             "mesh kernel path: relay.health shows the kernel path forwarded them",
+             f"kernel_path {row.get('kernel_path')}, kernel_to_link {row.get('kernel_to_link')}, to_link {row.get('to_link')}, "
+             f"kernel_failed {row.get('kernel_failed')}")
+    # 3. a NetBird policy that does not allow the rule's port: user space sees NetBird's drop, the kernel path does not
+    t = set_policy_udp_elsewhere()
+    try:
+        counts = {}
+        for name, extra in (("user space", ""), ("kernel path", "kernel_path = true\nkernel_path_bypasses_netfilter = true\n")):
+            T.write_cfg(relay_decl(rule, extra))
+            relay = start_relay()
+            time.sleep(1)
+            tag = "kpol" + ("k" if extra else "u")
+            tool_b("udp", B_IP, A_IP, "7002", "20", tag, WT)
+            time.sleep(1)
+            stop_relay(relay)
+            counts[name] = len(received(log, tag))
+        T.result(counts["user space"] == 0 and counts["kernel path"] == 20,
+                 "mesh kernel path: under a policy without the rule's UDP port, NetBird drops it for user space; the accepted bypass forwards it",
+                 f"user space {counts['user space']} of 20, kernel path {counts['kernel path']} of 20; policy in force after "
+                 f"{t if t is None else round(t, 1)} s")
+    finally:
+        set_policy("all")
+    srv.kill()
+    _ = out
+
+
 # ---------------------------------------------------------------- relay: TCP and link-initiated traffic
 
 def phase_relay_tcp() -> None:
@@ -1060,12 +1137,13 @@ def phase_policy() -> None:
 
 # ---------------------------------------------------------------- bench: relay UDP over the mesh
 
-def phase_bench() -> None:
+def phase_bench(kernel: bool = False) -> None:
     topo_link()
     T.sh("sysctl -qw net.ipv4.ipfrag_time=2")
     b("sysctl -qw net.ipv4.ipfrag_time=2")
     T.write_cfg(relay_decl(
-        f'  {{ direction = "remote-to-link", protocol = "udp", remote = "{B_IP}", listen_port = 7002, target = "192.0.2.2", target_port = 7002 }},'))
+        f'  {{ direction = "remote-to-link", protocol = "udp", remote = "{B_IP}", listen_port = 7002, target = "192.0.2.2", target_port = 7002 }},',
+        "kernel_path = true\nkernel_path_bypasses_netfilter = true\n" if kernel else ""))
     relay = start_relay()
     D = BENCH_SECONDS
     print(f"# bench host: {T.host_line()}; {D:g} s trials, {T.BENCH_STEPS} search steps", flush=True)
@@ -1093,18 +1171,19 @@ def phase_bench() -> None:
         rel = T.ceiling(trial_path("relay", size), 0.001)
         un = rel["unpaced"]
         frag = f", two fragments in the tunnel ({WT} MTU {mtu:,})" if size + 28 > mtu else ""
-        bench(f"mesh relay UDP {size}-byte payload{frag}: {fmt(rel['rate'])} datagrams/s with loss under 0.1 %",
+        bench(f"mesh relay{' kernel path' if kernel else ''} UDP {size}-byte payload{frag}: {fmt(rel['rate'])} datagrams/s with loss under 0.1 %",
                 f"unpaced: {fmt(un['offered_per_s'])} offered, {fmt(un['received'] / max(un['seconds'], 1e-9))} delivered/s, "
                 f"{fmt(un['relay_socket_drops'])} dropped at the relay's socket; wt0 alone (no relay) {fmt(base['rate'])}/s"
                 f"{' (generator-bound)' if base['generator_bound'] else ''}; {rel['trials']} trials of {D:g} s",
-                {"path": "mesh-relay-udp", "size": size, "rate": rel["rate"], "unpaced": un, "wt0_alone_rate": base["rate"],
+                {"path": "mesh-relay-udp-kernel" if kernel else "mesh-relay-udp", "size": size, "rate": rel["rate"], "unpaced": un, "wt0_alone_rate": base["rate"],
                  "wt0_alone_generator_bound": base["generator_bound"], "trial_seconds": D})
     stop_relay(relay)
 
 
 PHASES = {"relay": phase_relay, "relay-tcp": phase_relay_tcp, "proxy": phase_proxy, "service": phase_service,
           "mirror": phase_mirror, "l2": phase_l2, "policy": phase_policy, "policy-mirror": phase_policy_mirror,
-          "policy-lane": phase_policy_lane, "l2-hold": phase_l2_hold, "transports": phase_transports, "bench": phase_bench}
+          "policy-lane": phase_policy_lane, "l2-hold": phase_l2_hold, "transports": phase_transports, "bench": phase_bench,
+          "kernel": phase_kernel, "bench-kernel": lambda: phase_bench(kernel=True)}
 
 
 B_STEPS.update({"mirror-tags": b_mirror_tags, "mirror-arrived-quiet": b_mirror_quiet})

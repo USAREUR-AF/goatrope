@@ -176,7 +176,7 @@ case "${1:-}" in
         # and calls the lab control plane's API as the lab owner (the policy phase)
         vm a "cat > ~/.ssh/lab-owner && chmod 600 ~/.ssh/lab-owner" < "$lab/owner-password"
         ;;
-    test) shift; vm a "sudo python3 -I ~/goatrope/tests/mesh/test_mesh.py $*" ;;
+    test) shift; vm a "sudo GOATROPE_MESH_ENCAP=${GOATROPE_MESH_ENCAP:-gre} python3 -I ~/goatrope/tests/mesh/test_mesh.py $*" ;;
     api) shift; api "$@" ;;
     status)
         docker ps --filter "name=^$container\$" --format '{{.Names}} {{.Status}}'
