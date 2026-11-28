@@ -22,3 +22,5 @@ local = "192.0.2.10"               # an address the underlay holds
 remote = "198.51.100.20"           # the collector's address on the mesh
 session_id = 7                     # the collector's session_id (0 to 1023)
 filter = "udp"                     # optional: a BPF filter; "" or absent for every frame
+encap = "udp"                      # GRE in UDP: passes a mesh policy that allows UDP; "gre" needs one that allows all protocols
+udp_port = 4790                    # the collector opens this port (its [tap.erspan] says the same)

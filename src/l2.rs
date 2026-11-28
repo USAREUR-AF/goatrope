@@ -269,6 +269,9 @@ fn inspect(l: &L2, r: &Relay) -> Vec<Item> {
             if info(g, "pmtudisc").as_bool() != Some(false) || info(g, "ignore_df").as_bool() != Some(true) {
                 bad.push("outer fragmentation not allowed (want nopmtudisc, ignore-df)".into());
             }
+            if crate::fou::of_link(g) != l.encap {
+                bad.push(format!("encap {}", crate::fou::of_link(g).describe()));
+            }
             if g["mtu"].as_u64() != Some(1500) {
                 bad.push(format!("mtu {}", g["mtu"]));
             }
@@ -289,9 +292,25 @@ fn inspect(l: &L2, r: &Relay) -> Vec<Item> {
             }
         }
     };
-    let want_g =
-        format!("gretap {} to {} key {} on {}, mtu 1500, nopmtudisc, ignore-df, in {br}", l.local, l.peer, l.key, r.remote_interface);
+    let want_g = format!(
+        "gretap {} to {} key {} on {}, encap {}, mtu 1500, nopmtudisc, ignore-df, in {br}",
+        l.local,
+        l.peer,
+        l.key,
+        r.remote_interface,
+        l.encap.describe()
+    );
     item(&mut items, id("gretap"), Some(have == "as declared"), want_g, have);
+    if let crate::config::Encap::Udp(port) = l.encap {
+        let open = crate::fou::has_port(port);
+        item(
+            &mut items,
+            id("fou"),
+            Some(open),
+            format!("Foo-over-UDP port {port} open for GRE (encap udp)"),
+            if open { format!("port {port} open for GRE") } else { format!("port {port} not open") },
+        );
+    }
 
     let m = su::master(&l.port);
     item(
@@ -522,12 +541,16 @@ fn build(l: &L2, r: &Relay) -> Result<(), String> {
             && g["link"].as_str() == Some(r.remote_interface.as_str())
             && info(&g, "pmtudisc").as_bool() == Some(false)
             && info(&g, "ignore_df").as_bool() == Some(true)
+            && crate::fou::of_link(&g) == l.encap
     });
+    if let crate::config::Encap::Udp(port) = l.encap {
+        crate::fou::add_port(port)?; // what the far end sends arrives here, and is handed to GRE
+    }
     if !built {
         if su::exists(&gt) {
             nl::delete_link(&gt).map_err(|e| format!("{gt}: {e}"))?;
         }
-        ip(&[
+        let mut args: Vec<String> = [
             "link",
             "add",
             &gt,
@@ -543,7 +566,14 @@ fn build(l: &L2, r: &Relay) -> Result<(), String> {
             "ignore-df",
             "dev",
             &r.remote_interface,
-        ])?;
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if matches!(l.encap, crate::config::Encap::Udp(_)) {
+            args.extend(crate::fou::ip_args(l.encap)); // GRE in UDP (encap = "udp")
+        }
+        ip(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     }
     // Two requests: made on a WireGuard MTU of 1280 (NetBird's), the GRETAP starts below IPv6's
     // minimum MTU and has no IPv6 state, so addrgenmode is refused until the MTU is 1500.
@@ -765,6 +795,7 @@ mod tests {
         L2 {
             name: "lane0".into(),
             port: "lp0".into(),
+            encap: crate::config::Encap::Gre,
             peer: "203.0.113.2".into(),
             local: "203.0.113.1".into(),
             key: 4242,

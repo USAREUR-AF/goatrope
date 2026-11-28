@@ -11,7 +11,8 @@
 
 use serde_json::{json, Value};
 
-use crate::config::{pystr, Mirror, Tap};
+use crate::config::{pystr, Encap, Mirror, Tap};
+use crate::fou;
 use crate::sysutil as su;
 use crate::tap::{item, Item};
 
@@ -47,13 +48,17 @@ pub fn hooks(tap: &Tap) -> &'static [&'static str] {
 
 pub fn render(tap: &Tap, header: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    if tap.mirrors.iter().any(|m| matches!(m.encap, Encap::Udp(_))) {
+        out.push(fou::modules_file(header));
+    }
     for m in &tap.mirrors {
         let d = dev(m);
         let filter = if m.filter.is_empty() { "every frame".to_string() } else { format!("filter {}", pystr(&m.filter)) };
         out.push((
             format!("{NET}/03-goatrope-{d}.netdev"),
             format!(
-                "{header}# mirror: {} ({filter}) to {} as ERSPAN type II session {}; outer packets may be fragmented
+                "{header}# mirror: {} ({filter}) to {} as ERSPAN type II session {}, encap {}; outer packets may be fragmented
+# (with encap udp, goatrope-ports sets the interface's encapsulation: networkd does not set it on an erspan interface)
 [NetDev]
 Name={d}
 Kind=erspan
@@ -73,6 +78,7 @@ Independent=yes
                 m.ports.join(", "),
                 m.remote,
                 m.gre_key,
+                m.encap.describe(),
                 m.local,
                 m.remote,
                 m.gre_key
@@ -190,6 +196,19 @@ pub fn apply(tap: &Tap, wait_for: impl Fn(&str, f64) -> bool) -> Vec<String> {
             problems.push(format!("the mirror interface {d} did not appear (systemd-networkd makes it)"));
             continue;
         }
+        // GRE in UDP: systemd-networkd makes the erspan interface, and its encapsulation is set here
+        if fou::of_link(&link_json(&d)) != m.encap {
+            if matches!(m.encap, Encap::Udp(_)) && !fou::load() {
+                problems.push(format!("{d}: the fou module cannot be loaded; encap = \"udp\" needs it"));
+                continue;
+            }
+            let mut args = vec!["ip".to_string(), "link".into(), "set".into(), d.clone(), "type".into(), "erspan".into()];
+            args.extend(fou::ip_args(m.encap));
+            let r = su::run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            if r.code != 0 {
+                problems.push(format!("{d}: its encapsulation ({}) could not be set: {}", m.encap.describe(), r.stderr.trim()));
+            }
+        }
         su::write(&format!("/proc/sys/net/ipv6/conf/{d}/disable_ipv6"), "1");
         su::run(&["ip", "link", "set", &d, "arp", "off"]);
         su::run(&["ip", "link", "set", &d, "up"]);
@@ -229,7 +248,8 @@ pub fn state(tap: &Tap) -> Value {
         .mirrors
         .iter()
         .map(|m| json!({"dev": dev(m), "pref": pref(m), "ports": m.ports, "hooks": hooks(tap),
-                        "underlay": m.underlay, "local": m.local, "remote": m.remote, "filter": m.filter}))
+                        "underlay": m.underlay, "local": m.local, "remote": m.remote, "filter": m.filter,
+                        "encap": m.encap.describe()}))
         .collect::<Vec<_>>())
 }
 
@@ -265,7 +285,7 @@ fn link_json(d: &str) -> Value {
 fn describe(l: &Value) -> String {
     let i = &l["linkinfo"]["info_data"];
     format!(
-        "{} session {} from {} to {}, {}{}, {}, mtu {}",
+        "{} session {} from {} to {}, {}{}, {}, mtu {}, encap {}",
         l["linkinfo"]["info_kind"].as_str().unwrap_or("?"),
         // ip shows the key as a dotted quad: 0.0.3.255 is session 1023
         i["okey"]
@@ -278,12 +298,19 @@ fn describe(l: &Value) -> String {
         if i["pmtudisc"].as_bool() == Some(false) { "nopmtudisc" } else { "pmtudisc" },
         if i["ignore_df"].as_bool() == Some(true) { ", ignore-df" } else { "" },
         if i["erspan_ver"].as_i64() == Some(1) { "type II" } else { "not type II" },
-        l["mtu"]
+        l["mtu"],
+        fou::of_link(l).describe()
     )
 }
 
 fn want_link(m: &Mirror) -> String {
-    format!("erspan session {} from {} to {}, nopmtudisc, ignore-df, type II, mtu {MTU}", m.gre_key, m.local, m.remote)
+    format!(
+        "erspan session {} from {} to {}, nopmtudisc, ignore-df, type II, mtu {MTU}, encap {}",
+        m.gre_key,
+        m.local,
+        m.remote,
+        m.encap.describe()
+    )
 }
 
 pub fn check(tap: &Tap, items: &mut Vec<Item>) {

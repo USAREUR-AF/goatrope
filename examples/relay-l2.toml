@@ -22,3 +22,5 @@ key = 4242                        # GRE key, the same at both ends
 accept_layer2 = true              # required: the lane carries the far side's frames onto eth2's link (ADR 0002)
 ethertypes = ["0x0806", "0x0800"] # ARP and IPv4 only; every other EtherType is dropped and counted
 macs = ["02:00:00:00:b0:01"]      # source MACs accepted from across the tunnel; any other is dropped and counted
+encap = "udp"                     # GRETAP in UDP: passes a mesh policy that allows UDP; "gre" needs one that allows all protocols
+udp_port = 4791                   # both ends open and send to this port

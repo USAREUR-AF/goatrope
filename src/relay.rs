@@ -1269,6 +1269,11 @@ WantedBy=multi-user.target
     );
     let r = cfg.relay.as_ref().unwrap();
     files.insert(crate::relay_filter::SYSCTL.to_string(), crate::relay_filter::sysctl_file(r, &h));
+    if cfg.relay.as_ref().unwrap().l2.iter().any(|l| matches!(l.encap, crate::config::Encap::Udp(_))) {
+        // GRE in UDP: the relay unit cannot load modules (ProtectKernelModules), so fou loads at boot
+        let (path, text) = crate::fou::modules_file(&h);
+        files.insert(path, text);
+    }
     files
 }
 

@@ -43,7 +43,7 @@ pub enum Source {
     /// a copy of a link, receive only: one or two tap ports (inline: the bridge port that sees both directions)
     Tap { ports: Vec<String> },
     /// an ERSPAN mirror arriving on this machine, decapsulated by the tap's one port
-    Erspan { port: String, underlay: String, local: String, remote: String, session: i64, version: i64 },
+    Erspan { port: String, underlay: String, local: String, remote: String, session: i64, version: i64, encap: config::Encap },
     /// machines on the link that send first, to goatrope's address (or a proxy address) at `port`
     Link { addresses: Vec<String>, port: u16, at: String },
     /// a mesh peer that sends first, to goatrope at `port` over `transport`
@@ -66,12 +66,12 @@ pub enum Destination {
     /// mesh peers at `port` over `transport`
     Peer { addresses: Vec<String>, port: u16, transport: String },
     /// the far end of a layer-2 lane: `local` is this end's tunnel address
-    PeerL2 { address: String, local: String, key: u32, transport: String },
+    PeerL2 { address: String, local: String, key: u32, transport: String, encap: config::Encap },
     /// the inline bridge's other port
     TapPort { port: String },
     /// a remote collector of an ERSPAN mirror, keyed by `session`, sent from `local` on `underlay`
     /// (the mesh interface; the mirror needs no relay transport)
-    Collector { address: String, session: i64, local: String, underlay: String },
+    Collector { address: String, session: i64, local: String, underlay: String, encap: config::Encap },
 }
 
 /// What is let through; everything else is dropped.
@@ -454,6 +454,7 @@ pub fn from_config(cfg: &Config) -> Model {
                     local: lane.local.clone(),
                     key: lane.key,
                     transport: t.name.clone(),
+                    encap: lane.encap,
                 }],
                 filter: Filter::Layer2 { ethertypes: lane.ethertypes.clone(), macs: lane.macs.clone() },
                 transform: Transform::None,
@@ -478,6 +479,7 @@ fn tap_source(tap: Option<&Tap>, ports: &[String]) -> Source {
             remote: e.remote.clone(),
             session: e.gre_key,
             version: e.version,
+            encap: e.encap,
         };
     }
     Source::Tap { ports: ports.to_vec() }
@@ -523,6 +525,7 @@ fn tap_flows(tap: &Tap, flows: &mut Vec<Flow>) {
                 session: m.gre_key,
                 local: m.local.clone(),
                 underlay: m.underlay.clone(),
+                encap: m.encap,
             }],
             filter: Filter::Bpf(m.filter.clone()),
             transform: Transform::None,
@@ -665,7 +668,8 @@ files = 40
                 address: "198.51.100.20".into(),
                 session: 7,
                 local: "192.0.2.10".into(),
-                underlay: "wt0".into()
+                underlay: "wt0".into(),
+                encap: config::Encap::Udp(4790)
             }]
         );
         assert_eq!(f.filter, Filter::Bpf("udp".into()));
@@ -675,8 +679,8 @@ files = 40
 
         // two mirrors on a listen tap: one flow each, in the order declared; filter "" when absent
         let two = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"mirror-port\"\nports = [\"enxa\", \"enxb\"]\nmanagement = \"eth0\"\n[tap.record]\nports = [\"enxa\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n\
-                   [[tap.mirror]]\nports = [\"enxa\", \"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.20\"\nsession_id = 1023\n\
-                   [[tap.mirror]]\nports = [\"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.21\"\nsession_id = 0\nfilter = \"udp\"\n";
+                   [[tap.mirror]]\nports = [\"enxa\", \"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.20\"\nsession_id = 1023\nencap = \"gre\"\n\
+                   [[tap.mirror]]\nports = [\"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.21\"\nsession_id = 0\nfilter = \"udp\"\nencap = \"udp\"\nudp_port = 4790\n";
         let m = model(two);
         assert_eq!(names(&m), ["record-enxa", "mirror-1023", "mirror-0"]);
         assert_eq!(m.flows[1].from, Source::Tap { ports: vec!["enxa".into(), "enxb".into()] });
@@ -837,7 +841,13 @@ allow = [
         assert_eq!(f.from, Source::Port { interface: "eth2".into() });
         assert_eq!(
             f.to,
-            vec![Destination::PeerL2 { address: "203.0.113.21".into(), local: "203.0.113.20".into(), key: 4242, transport: "mesh".into() }]
+            vec![Destination::PeerL2 {
+                address: "203.0.113.21".into(),
+                local: "203.0.113.20".into(),
+                key: 4242,
+                transport: "mesh".into(),
+                encap: config::Encap::Udp(4791)
+            }]
         );
         assert_eq!(f.filter, Filter::Layer2 { ethertypes: vec![0x0806, 0x0800], macs: vec!["02:00:00:00:b0:01".into()] });
         assert_eq!(f.accept, vec!["layer2".to_string()]);
