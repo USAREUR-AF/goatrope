@@ -452,8 +452,9 @@ has none.
 
 The remote mirror (ERSPAN) and the layer-2 lane (GRETAP) are GRE, IP protocol 47. A mesh
 access policy that allows only some protocols (NetBird's offer all, TCP, UDP or ICMP) drops
-GRE, so each of `[[tap.mirror]]`, `[tap.erspan]` and `[[relay.l2]]` declares `encap`, with no
-default ([ADR 0004](docs/adr/0004-relay-1-0.md), Amendment: encapsulation):
+GRE, so `[[tap.mirror]]` and `[[relay.l2]]` each declare `encap`, with no default, and
+`[tap.erspan]` may (it defaults to `"gre"`, what a switch sends and what 0.2.0 received)
+([ADR 0004](docs/adr/0004-relay-1-0.md), Amendment: encapsulation):
 
 | `encap` | On the mesh | The mesh policy between the two ends must allow |
 |---|---|---|

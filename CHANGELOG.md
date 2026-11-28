@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-- `encap = "gre" | "udp"`, required, no default, on `[[tap.mirror]]`, `[tap.erspan]` and
-  `[[relay.l2]]` (ADR 0004, Amendment: encapsulation): `"udp"` carries the same GRE packet in
-  UDP to `udp_port` (Foo-over-UDP), so the remote mirror and the layer-2 lane cross a mesh
-  policy that allows UDP but not every protocol. `check` reports each encapsulation and open
-  port; install refuses when the `fou` module cannot be loaded. Existing declarations add
-  `encap = "gre"`. Namespace phases `mirror-udp` (with its collector steps) and `l2-udp`.
+- `encap = "gre" | "udp"`, required, no default, on `[[tap.mirror]]` and `[[relay.l2]]`, and
+  optional on `[tap.erspan]`, where it defaults to `"gre"`, so a 0.2.0 declaration is unchanged (ADR
+  0004, Amendment: encapsulation): `"udp"` carries the same GRE packet in UDP to `udp_port` (Foo-
+  over-UDP), so the remote mirror and the layer-2 lane cross a mesh policy that allows UDP but not
+  every protocol. `check` reports each encapsulation and open port; install refuses when the `fou`
+  module cannot be loaded. Namespace phases `mirror-udp` (with its collector steps) and `l2-udp`.
 - relay kernel path (ADR 0006), opt-in (`kernel_path = true`): a tc program on the WireGuard
   interface's ingress, built by goatrope as BPF instructions (no object file, no new dependency),
   forwards the well-formed datagrams of UDP `remote-to-link` rules to the link with

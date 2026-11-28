@@ -2222,7 +2222,6 @@ local = "203.0.113.10"
 remote = "203.0.113.1"
 session_id = 100
 version = 1
-encap = "gre"
 [tap.record]
 ports = ["grspan0"]
 filter = ""

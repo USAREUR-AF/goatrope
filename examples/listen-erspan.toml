@@ -15,7 +15,7 @@ local = "192.0.2.10"               # this machine's address, where the switch se
 remote = "198.51.100.1"            # the address the switch sends the mirror from
 session_id = 100                   # the switch's mirror session (0 to 1023); other sessions are not received
 version = 1                        # 1: ERSPAN type II; 2: type III
-encap = "gre"                      # a switch sends GRE; "udp" with udp_port when the sender is a goatrope mirror with encap = "udp"
+# encap = "udp"                    # optional, default "gre" (what a switch sends); "udp" with udp_port for a goatrope mirror in UDP
 
 [tap.record]
 ports = ["grspan0"]

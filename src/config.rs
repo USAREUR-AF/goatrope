@@ -731,8 +731,8 @@ fn mirror_table(v: &Value, i: usize, mode: &str, tap_ports: &[String]) -> R<Mirr
 fn erspan_table(v: &Value, port: &str) -> R<Erspan> {
     let w = "[tap.erspan]";
     let t = as_table(v, w)?;
-    let req = ["underlay", "local", "remote", "session_id", "version", "encap"];
-    keys(t, w, &[&req[..], &["udp_port"]].concat(), &req)?;
+    let req = ["underlay", "local", "remote", "session_id", "version"];
+    keys(t, w, &[&req[..], &["encap", "udp_port"]].concat(), &req)?;
     let underlay = ifname(&t["underlay"], &format!("{w}.underlay"))?;
     if underlay == port {
         return err(format!("{w}.underlay is the tap port; the mirror arrives on another interface, which holds {w}.local"));
@@ -750,7 +750,8 @@ fn erspan_table(v: &Value, port: &str) -> R<Erspan> {
         Value::Integer(n) if *n == 1 || *n == 2 => *n,
         _ => return err(format!("{w}.version must be 1 (ERSPAN type II) or 2 (type III)")),
     };
-    let encap = encap(t, w)?;
+    // optional here, unlike on a mirror or a lane: 0.2.0 declared no encap, and a switch sends GRE
+    let encap = if t.contains_key("encap") || t.contains_key("udp_port") { encap(t, w)? } else { Encap::Gre };
     Ok(Erspan { underlay, local, remote, gre_key, version, encap })
 }
 
@@ -1748,6 +1749,20 @@ CONVERT
         assert!(e(&twice).contains("declared twice"));
         let extra = proxy("192.0.2.60", "198.51.100.5", "192.0.2.60") + "mac = \"02:00:00:00:00:01\"\n";
         assert!(e(&extra).contains("unknown key"));
+    }
+
+    #[test]
+    fn erspan_encap_defaults_to_gre_as_in_0_2_0() {
+        // a 0.2.0 [tap.erspan], with no encap: it still parses, as GRE
+        let v020 = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"erspan\"\nports = [\"grspan0\"]\nmanagement = \"eth0\"\n\
+                    [tap.erspan]\nunderlay = \"eth1\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.1\"\nsession_id = 100\nversion = 1\n\
+                    [tap.record]\nports = [\"grspan0\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n";
+        let t = parse(v020, "x.toml").unwrap().tap.unwrap();
+        assert_eq!(t.erspan.unwrap().encap, Encap::Gre);
+        let udp = v020.replace("version = 1\n", "version = 1\nencap = \"udp\"\nudp_port = 4790\n");
+        assert_eq!(parse(&udp, "x.toml").unwrap().tap.unwrap().erspan.unwrap().encap, Encap::Udp(4790));
+        // a udp_port with no encap is not taken as "udp": the key that says so is missing
+        assert!(e(&v020.replace("version = 1\n", "version = 1\nudp_port = 4790\n")).contains("encap must be \"gre\""));
     }
 
     #[test]
