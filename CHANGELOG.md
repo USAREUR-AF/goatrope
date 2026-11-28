@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- relay: why it refused (exit 2) or stopped (exit 1) is written to `relay.health` before it exits;
+  `check` item `relay-health` and `status` show it, for example `refused 12 s ago: IP forwarding
+  is on (ipv4 on r0): ...`, instead of `absent` (#46).
 - `encap = "gre" | "udp"`, required, no default, on `[[tap.mirror]]` and `[[relay.l2]]`, and
   optional on `[tap.erspan]`, where it defaults to `"gre"`, so a 0.2.0 declaration is unchanged (ADR
   0004, Amendment: encapsulation): `"udp"` carries the same GRE packet in UDP to `udp_port` (Foo-

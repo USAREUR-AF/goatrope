@@ -1094,6 +1094,11 @@ print(replies)
         relay.kill()
         rc = None
     result(rc == 1, "relay: it stops when IP forwarding is turned on while it runs", f"exit {rc}")
+    try:
+        why = json.load(open("/var/lib/goatrope/relay.health")).get("stopped", "")
+    except (OSError, ValueError):
+        why = ""
+    result("IP forwarding was turned on" in why, "relay: relay.health records why it stopped", why[:160])
     sh("sysctl -qw net.ipv4.conf.r0.forwarding=0")
 
 
@@ -1478,6 +1483,11 @@ def phase_relay_service() -> None:
     u = unit_props()
     result(u.get("ActiveState") == "failed" and u.get("ExecMainStatus") == "2" and u.get("NRestarts") == "0",
            "relay service: a refusal at start (IP forwarding on) is not restarted", str(u))
+    p = gr("check", "--config", CFG)
+    row = next((ln for ln in p.stdout.splitlines() if "relay-health" in ln), "")
+    st = gr("status", "--config", CFG).stdout
+    result(p.returncode == 3 and "refused" in row and "IP forwarding is on" in row and "refused" in st and "IP forwarding is on" in st,
+           "relay service: check and status say why it refused (not 'absent'), from relay.health", row.strip()[:220])
     sh("sysctl -qw net.ipv4.conf.r0.forwarding=0")
     sh("systemctl reset-failed goatrope-relay.service", check=False)
     sh("systemctl start goatrope-relay.service")
