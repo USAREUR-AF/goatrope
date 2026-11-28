@@ -504,11 +504,20 @@ def phase_service() -> None:
 # ---------------------------------------------------------------- remote mirror to a collector over wt0
 
 SESSION = 7
+# encap for the mirror, the collector and the lane: unset (a tree before the encap key), "gre" or "udp"
+ENCAP = os.environ.get("GOATROPE_MESH_ENCAP", "")
+
+
+def encap_lines(port: int) -> str:
+    if not ENCAP:
+        return ""
+    return f'encap = "{ENCAP}"\n' + (f"udp_port = {port}\n" if ENCAP == "udp" else "")
 
 
 def b_side(step: str) -> None:
     """Run a step of a phase on machine b, and record its assertions here."""
-    p = b(f"cd /home/ubuntu/goatrope && python3 -I tests/mesh/test_mesh.py --b {step} {A_IP} {B_IP}", check=False, timeout=600)
+    p = b(f"cd /home/ubuntu/goatrope && GOATROPE_MESH_ENCAP={ENCAP} python3 -I tests/mesh/test_mesh.py --b {step} {A_IP} {B_IP}",
+          check=False, timeout=600)
     lines = [ln for ln in p.stdout.splitlines() if ln.startswith(("ok - ", "not ok - "))]
     for ln in lines:
         ok = ln.startswith("ok - ")
@@ -532,7 +541,7 @@ local = "{b_ip}"
 remote = "{a_ip}"
 session_id = {SESSION}
 version = 1
-[tap.record]
+{encap_lines(4790)}[tap.record]
 ports = ["grspan0"]
 filter = ""
 file_mb = 5
@@ -540,7 +549,7 @@ files = 4
 """
 
 
-MIRROR_SENT = {"IA": 30, "IB": 30, "SM": 50, "BG": 50}   # mirrored: every one arrives
+MIRROR_SENT = {"IA": 30, "IB": 30, "SM": 50, "BG": 50, "RS": 30}   # mirrored: every one arrives (RS: after NetBird restarts)
 MIRROR_HELD = {"FX": 20}                                   # the mirror's filter excludes it
 
 
@@ -589,7 +598,7 @@ local = "{A_IP}"
 remote = "{B_IP}"
 session_id = {SESSION}
 filter = "not udp port 9999"
-""")
+{encap_lines(4790)}""")
     p = T.gr("install", "--config", T.CFG)
     T.result(p.returncode == 0, f"mesh mirror: install (inline tap, mirror of tp0 to the collector over {WT})",
              f"exit {p.returncode}: {(p.stdout + p.stderr).strip()[-300:]}")
@@ -603,11 +612,21 @@ filter = "not udp port 9999"
     time.sleep(2)
     fb, fa = cb.stop(), ca.stop()
     sent = int(open(f"/sys/class/net/goatrope-m{SESSION}/statistics/tx_packets").read())
-    want = sum(MIRROR_SENT.values())
+    want = sum(v for k, v in MIRROR_SENT.items() if k != "RS")
     T.result(sent == want, "mesh mirror: the mirror interface sent exactly the copies the filter passes", f"{sent} of {want}")
     a_to_b = len(T.tagged(fb, b"IA")) + len(T.tagged(fb, b"SM")) + len(T.tagged(fb, b"BG")) + len(T.tagged(fb, b"FX"))
     T.result(a_to_b == 150 and len(T.tagged(fa, b"IB")) == 30, "mesh mirror: the inline link carries both directions",
              f"b0 got {a_to_b} of 150 from a; a0 got {len(T.tagged(fa, b'IB'))} of 30 from b")
+    # the underlay is made again (a NetBird restart): the mirror is kernel-only and not bound to wt0, so it goes on
+    old = open(f"/sys/class/net/{WT}/ifindex").read().strip()
+    T.sh("systemctl restart netbird", check=False)
+    b("systemctl restart netbird", check=False)  # the collector's end too
+    settled = wait_for(lambda: os.path.exists(f"/sys/class/net/{WT}") and "1/1 Connected" in T.sh("netbird status", check=False).stdout
+                       and path_kind() == "P2P", 90, 1)
+    time.sleep(3)
+    new = open(f"/sys/class/net/{WT}/ifindex").read().strip()
+    T.raw_inject("a", "a0", MIRROR_SENT["RS"], b"RS")
+    T.check_exit(0, f"mesh mirror: after NetBird restarted at both ends (wt0 index {old} -> {new}, settled in {settled if settled is None else round(settled)} s)")
     b_side("mirror-arrived")
     p = T.gr("uninstall", "--purge")
     T.result(p.returncode == 0 and not os.path.exists(f"/sys/class/net/goatrope-m{SESSION}"),
@@ -635,7 +654,7 @@ key = 4242
 accept_layer2 = true
 ethertypes = ["0x0806", "0x0800", "0x88b5"]
 macs = ["{macs}"]
-"""
+{encap_lines(4791)}"""
 
 
 def lane_topo(run, host_ns: str, mac: str, addr: str) -> None:
@@ -848,18 +867,19 @@ def phase_policy_mirror() -> None:
     b_side("mirror-collector")
     T.topo_inline()
     T.stand_in_watchdog()
-    T.write_cfg(T.INLINE + f'\n[[tap.mirror]]\nports = ["tp0"]\nunderlay = "{WT}"\nlocal = "{A_IP}"\nremote = "{B_IP}"\nsession_id = {SESSION}\n')
+    T.write_cfg(T.INLINE + f'\n[[tap.mirror]]\nports = ["tp0"]\nunderlay = "{WT}"\nlocal = "{A_IP}"\nremote = "{B_IP}"\nsession_id = {SESSION}\n'
+                + encap_lines(4790))
     p = T.gr("install", "--config", T.CFG)
     T.result(p.returncode == 0, "mesh policy: the goatrope mirror installed", f"exit {p.returncode}")
     expect = []
     for i, kind in enumerate(("all", "udptcp", "all")):
         t = set_policy(kind)
         T.raw_inject("a", "a0", 50, f"P{i}".encode())
-        expect.append(f"P{i}:{50 if kind == 'all' else 0}")
+        expect.append(f"P{i}:{50 if kind == 'all' or ENCAP == 'udp' else 0}")
         T.result(t is not None, f"mesh policy: policy {kind} in force (NetBird's input filter on both machines)",
                  f"after {t if t is None else round(t)} s")
     b(f"echo GOATROPE_MESH_TAGS={','.join(expect)} > /tmp/gr-mesh/tags")
-    pb = b(f"cd /home/ubuntu/goatrope && GOATROPE_MESH_TAGS={','.join(expect)} python3 -I tests/mesh/test_mesh.py --b mirror-tags {A_IP} {B_IP}",
+    pb = b(f"cd /home/ubuntu/goatrope && GOATROPE_MESH_ENCAP={ENCAP} GOATROPE_MESH_TAGS={','.join(expect)} python3 -I tests/mesh/test_mesh.py --b mirror-tags {A_IP} {B_IP}",
            check=False)
     for ln in pb.stdout.splitlines():
         if ln.startswith(("ok - ", "not ok - ")):
@@ -885,8 +905,8 @@ def phase_policy_lane() -> None:
     for kind in ("all", "udptcp", "all"):
         t = set_policy(kind)
         n = ping(T.sh, "hostA", "192.0.2.2", 10)
-        want = 10 if kind == "all" else 0
-        T.result(n == want, f"mesh policy: lane pings under protocol {kind}", f"{n} of 10 (expected {want}); policy in force after {t} s")
+        want = 10 if kind == "all" or ENCAP == "udp" else 0
+        T.result(n == want, f"mesh policy: lane (encap {ENCAP or 'gre'}) pings under protocol {kind}", f"{n} of 10 (expected {want}); policy in force after {t} s")
     # a lane already carrying traffic when the policy is narrowed: its GRE flow is established in connection tracking
     pinger = subprocess.Popen(["ip", "netns", "exec", "hostA", "ping", "-n", "-q", "-i", "0.2", "-c", "300", "192.0.2.2"],
                               stdout=subprocess.PIPE, text=True)
