@@ -1535,7 +1535,18 @@ pub fn parse(text: &str, path: &str) -> R<Config> {
         Ok(d) => d,
         Err(e) => return err(format!("{path}: not valid TOML: {}", e.message())),
     };
-    keys(&doc, path, &["schema", "tap", "send", "decode", "relay"], &["schema"])?;
+    match doc.get("schema").and_then(|v| v.as_integer()) {
+        Some(1) => parse_doc(&doc, path),
+        // the declaration written as flows (docs/adr/0007-one-flow-model.md)
+        Some(2) => crate::schema2::parse(&doc, path),
+        Some(_) => err(format!("{path}: schema must be 1 or 2")),
+        None => err(format!("{path}: missing required key(s) schema; there is no default")),
+    }
+}
+
+/// A schema 1 document, parsed: every table validated.
+pub fn parse_doc(doc: &Table, path: &str) -> R<Config> {
+    keys(doc, path, &["schema", "tap", "send", "decode", "relay"], &["schema"])?;
     if doc["schema"].as_integer() != Some(1) {
         return err(format!("{path}: schema must be 1"));
     }

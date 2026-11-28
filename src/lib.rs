@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod relay;
 pub mod relay_filter;
 pub mod relay_tcp;
+pub mod schema2;
 pub mod send;
 pub mod sys;
 pub mod sysutil;

@@ -16,7 +16,8 @@ goatrope command line.
   goatrope status    [--config PATH]           what the machine is doing now
   goatrope check     [--config PATH] [--json]  exit 0: matches the declaration; 3: differs; other: error
   goatrope uninstall [--purge]                 remove everything install wrote and restore the ports
-  goatrope validate  [--config PATH]           check the declaration alone, without touching the machine
+  goatrope validate  [--config PATH] [--flows] check the declaration alone, without touching the machine;
+                                               --flows: print it in schema 2, as flows (ADR 0007)
   goatrope flows     [--config PATH] [--json]  the declaration's flows (ADR 0007); --json: the declared-link manifest
   goatrope relay     [--config PATH]           run the relay in the foreground (install runs it as a service)
   goatrope l2 down                             close every layer-2 lane (the relay unit runs it when the relay stops)
@@ -106,6 +107,7 @@ fn refused(e: tap::Refusal) -> i32 {
 fn run(verb: &str, rest: &[String]) -> i32 {
     let (allowed, npos): (&[&str], usize) = match verb {
         "check" | "flows" => (&["--json"], 0),
+        "validate" => (&["--flows"], 0),
         "deploy" => (&["--dry-run"], 0),
         "uninstall" => (&["--purge"], 0),
         "run-send" => (&[], 1),
@@ -137,6 +139,10 @@ fn run(verb: &str, rest: &[String]) -> i32 {
         }
     };
     match verb {
+        "validate" if flag("--flows") => {
+            print!("{}", goatrope::schema2::print(&cfg));
+            return EXIT_OK;
+        }
         "validate" => {
             println!("{}: valid", a.config);
             println!("{}", banner(&cfg));

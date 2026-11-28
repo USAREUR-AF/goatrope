@@ -11,6 +11,10 @@
   over-UDP), so the remote mirror and the layer-2 lane cross a mesh policy that allows UDP but not
   every protocol. `check` reports each encapsulation and open port; install refuses when the `fou`
   module cannot be loaded. Namespace phases `mirror-udp` (with its collector steps) and `l2-udp`.
+- flow model, step 3 (ADR 0007): schema 2, the declaration written as flows (`[tap]` for the ports,
+  `[transport.<name>]`, `[link]`, `[[flow]]`). A schema 2 file is translated into the schema 1
+  tables and validated by the same code, and a refusal names its flow. `goatrope validate --flows`
+  prints any declaration in schema 2; every example reads back as the same flows.
 - relay kernel path (ADR 0006), opt-in (`kernel_path = true`): a tc program on the WireGuard
   interface's ingress, built by goatrope as BPF instructions (no object file, no new dependency),
   forwards the well-formed datagrams of UDP `remote-to-link` rules to the link with
