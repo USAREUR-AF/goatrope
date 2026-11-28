@@ -34,7 +34,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use crate::config::Relay;
+use crate::config::{Relay, RelayRule};
 use crate::nl;
 
 /// The tc priority of the relay's filter on the WireGuard interface's ingress.
@@ -715,9 +715,24 @@ pub fn detach_all() -> Result<usize, String> {
 pub fn eligible(r: &Relay) -> Vec<(Ipv4Addr, u16, Ipv4Addr, u16)> {
     r.rules
         .iter()
-        .filter(|x| x.protocol == "udp" && x.direction == "remote-to-link" && x.link_address.is_none())
+        .filter(|x| carries(r, x))
         .filter_map(|x| Some((x.remote.parse().ok()?, x.listen_port, x.target.parse().ok()?, x.target_port)))
         .collect()
+}
+
+/// Whether the kernel path carries this rule when `kernel_path = true`: a UDP `remote-to-link` rule
+/// with no proxy address, IPv4 at the remote, the target and the relay's link address. A `both`
+/// rule stays in user space: the link filter admits the target's replies only for flows conntrack
+/// saw leave, and a kernel-path datagram never passes conntrack.
+pub fn carries(r: &Relay, rule: &RelayRule) -> bool {
+    let v4 = |a: &str| a.parse::<Ipv4Addr>().is_ok();
+    r.kernel_path
+        && rule.protocol == "udp"
+        && rule.direction == "remote-to-link"
+        && rule.link_address.is_none()
+        && v4(&rule.remote)
+        && v4(&rule.target)
+        && v4(r.link_address.split('/').next().unwrap_or_default())
 }
 
 fn rules_json(rules: &[(Ipv4Addr, u16, Ipv4Addr, u16)]) -> serde_json::Value {
