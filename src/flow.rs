@@ -112,6 +112,9 @@ pub enum Carriage {
     Decoder,
     /// the relay's sockets, in user space
     RelaySocket,
+    /// the kernel path: a tc program on the mesh interface rewrites and forwards each well-formed
+    /// datagram; the relay's socket carries what the program passes up (ADR 0006)
+    Kernel,
     /// a GRETAP interface in a bridge
     Gretap,
     /// tc `mirred` to an ERSPAN type II interface (a remote mirror)
@@ -320,6 +323,7 @@ fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
         Limits { max_connections: None, receive_buffer_kb: Some(rule.receive_buffer_kb) }
     };
     let own = r.link_address.split('/').next().unwrap_or_default().to_string();
+    let kernel = crate::kpath::carries(r, rule);
     let (from, to, replies) = if rule.link_initiated() {
         (
             Source::Link { addresses: rule.sources.clone(), port: rule.listen_port, at: rule.link_address.clone().unwrap_or(own) },
@@ -341,10 +345,11 @@ fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
         to: vec![to],
         filter: Filter::Protocol(rule.protocol.clone()),
         transform: Transform::Relay { appear_as: rule.link_address.clone() },
-        carriage: Carriage::RelaySocket,
+        carriage: if kernel { Carriage::Kernel } else { Carriage::RelaySocket },
         replies,
         limits,
-        accept: vec![],
+        // netfilter does not see what the kernel path forwards; the declaration accepts that by name
+        accept: if kernel && r.kernel_path_bypasses_netfilter { vec!["kernel_path_bypasses_netfilter".into()] } else { vec![] },
     }
 }
 
@@ -537,6 +542,38 @@ allow = [
         assert!(t.replies);
         assert_eq!(t.limits, Limits { max_connections: Some(config::DEFAULT_MAX_CONNECTIONS as usize), receive_buffer_kb: None });
         assert_eq!(m.flows[4].limits.max_connections, Some(16));
+    }
+
+    #[test]
+    fn the_kernel_path_carries_only_plain_remote_to_link_udp_rules() {
+        // without kernel_path every rule is the relay's sockets
+        assert!(model(RELAY).flows.iter().all(|f| f.carriage != Carriage::Kernel));
+
+        let with = |extra: &str| {
+            model(&RELAY.replace("link_address = \"192.0.2.50/24\"\n", &format!("link_address = \"192.0.2.50/24\"\n{extra}")))
+        };
+        let m = with("kernel_path = true\n");
+        let kernel: Vec<&str> = m.flows.iter().filter(|f| f.carriage == Carriage::Kernel).map(|f| f.name.as_str()).collect();
+        // the `both` rule (40002), link-to-remote and TCP rules stay in user space
+        assert_eq!(kernel, ["relay-udp-40000"]);
+        assert!(m.flows.iter().all(|f| f.accept.is_empty()));
+        assert_eq!(m.flow("relay-udp-40002").unwrap().carriage, Carriage::RelaySocket);
+
+        let m = with("kernel_path = true\nkernel_path_bypasses_netfilter = true\n");
+        for f in &m.flows {
+            let want: Vec<String> = if f.carriage == Carriage::Kernel { vec!["kernel_path_bypasses_netfilter".into()] } else { vec![] };
+            assert_eq!(f.accept, want, "{}", f.name);
+        }
+        assert_eq!(m.flow("relay-udp-40000").unwrap().carriage, Carriage::Kernel);
+
+        // a rule with a proxy address sends from that address, which the kernel path does not do
+        let mut cfg = config::parse(
+            &RELAY.replace("link_address = \"192.0.2.50/24\"\n", "link_address = \"192.0.2.50/24\"\nkernel_path = true\n"),
+            "t.toml",
+        )
+        .expect("valid");
+        cfg.relay.as_mut().unwrap().rules[0].link_address = Some("192.0.2.60".into());
+        assert!(from_config(&cfg).flows.iter().all(|f| f.carriage != Carriage::Kernel));
     }
 
     #[test]
