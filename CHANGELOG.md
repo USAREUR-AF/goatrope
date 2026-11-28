@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- relay TCP: a rule's listening socket has a socket filter that passes only SYNs from the rule's
+  `remote` or `sources`, so any other sender gets no SYN-ACK and cannot tell the port is open
+  (#48). `relay.health` and the rule's flow record count the refused segments as
+  `listener_drops`; the relay's own check after accept stays as a second layer. Namespace phase
+  `relay-tcp`: 3 of 3 attempts from another peer, and 3 of 3 from an unlisted link address, got no
+  SYN-ACK.
 - decode-and-send route guard (#43): a destination is resolved once and the checked address is
   the one used. UDP and TCP sockets are bound to the device the route left by and checked again
   every 2 s; a route added later through a tap port or the inline bridge makes the sends fail and
