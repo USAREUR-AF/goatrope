@@ -1466,7 +1466,7 @@ PHASES["flows"] = phase_flows
 
 
 def unit_props(unit: str = "goatrope-relay.service") -> dict:
-    out = sh(f"systemctl show {unit} -p ActiveState -p SubState -p NRestarts -p ExecMainStatus -p Result", check=False).stdout
+    out = sh(f"systemctl show {unit} -p ActiveState -p SubState -p NRestarts -p ExecMainStatus -p Result -p MainPID", check=False).stdout
     return dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
 
 
@@ -4081,21 +4081,67 @@ def phase_l2() -> None:
     result(any("lane0 up" in ln for ln in lane) and any("dropped" in ln for ln in lane), "l2: status shows the lane and its counters",
            " | ".join(lane)[:300])
 
-    # check 3 when part of the lane is removed; the relay stops on it, and its restart builds the lane again
-    for what, cmd, item_id in (("a filter", "tc filter del dev l2g-lane0 ingress pref 60000", "l2:lane0:filters:l2g-lane0"),
-                               ("the GRETAP interface", "ip link del l2g-lane0", "l2:lane0:gretap"),
-                               ("the bridge", "ip link del l2b-lane0", "l2:lane0:bridge")):
-        restarts = int(unit_props().get("NRestarts", "0"))
+    # each flow supervised on its own (ADR 0007, #54): part of the lane removed, the lane is closed and built again
+    # alone; the relay is not restarted and its UDP rule keeps forwarding
+    def rule_sent() -> int:
+        return int(sum((flow_record("relay-udp-7100").get("sent") or {}).values()))
+
+    def rule_send(n: int, tag: str) -> None:
+        code = ("import socket,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('203.0.113.2',0))\n"
+                f"for i in range({n}):\n s.sendto(b'{tag}%d'%i,('203.0.113.1',7100)); time.sleep(0.01)\n")
+        sh(f"ip netns exec endB python3 -c \"{code}\"")
+
+    pid = unit_props().get("MainPID")
+    restarts = int(unit_props().get("NRestarts", "0"))
+    for k, (what, cmd, item_id) in enumerate((("a filter", "tc filter del dev l2g-lane0 ingress pref 60000", "l2:lane0:filters:l2g-lane0"),
+                                             ("the GRETAP interface", "ip link del l2g-lane0", "l2:lane0:gretap"),
+                                             ("the bridge", "ip link del l2b-lane0", "l2:lane0:bridge")), start=1):
+        # paused so the check sees the drift before the relay mends it
+        sh("systemctl kill --signal=SIGSTOP goatrope-relay.service")
         sh(cmd)
         p = gr("check", "--config", CFG)
+        sh("systemctl kill --signal=SIGCONT goatrope-relay.service")
         diffs = [ln for ln in p.stdout.splitlines() if "DIFF" in ln]
         result(p.returncode == 3 and any(item_id in ln for ln in diffs), f"l2: {what} removed: check exits 3",
                f"exit {p.returncode}: {'; '.join(diffs)[:200]}")
-        back = l2_wait(lambda: int(unit_props().get("NRestarts", "0")) > restarts and gr("check", "--config", CFG).returncode == 0
-                       and l2_up("l2g-lane0"), 60, 1)
+        sent0 = rule_sent()
+        rule_send(20, f"keep{k}-")
+        back = l2_wait(lambda: gr("check", "--config", CFG).returncode == 0 and l2_up("l2g-lane0"), 60, 0.5)
+        time.sleep(2.5)
         n = l2_ping("hostA", "192.0.2.2", 5)
-        result(back is not None and n == 5, f"l2: {what} removed: the relay stops, is restarted and builds the lane again; check 0",
-               f"after {back:.0f} s, {n} of 5 pings" if back is not None else f"NRestarts {unit_props().get('NRestarts')}")
+        rec = flow_record("lane-lane0")
+        u = unit_props()
+        result(back is not None and n == 5 and rec.get("goatrope", {}).get("rebuilds") == k,
+               f"l2: {what} removed: the lane alone is closed and built again; check 0",
+               f"after {back:.1f} s, {n} of 5 pings, rebuilds {rec.get('goatrope', {}).get('rebuilds')}" if back is not None
+               else f"not back; lane record {rec.get('state')}: {rec.get('last_error')}")
+        result(u.get("MainPID") == pid and int(u.get("NRestarts", "0")) == restarts and rule_sent() - sent0 == 20,
+               f"l2: {what} removed: the relay is not restarted, and its UDP rule forwards meanwhile",
+               f"pid {pid} -> {u.get('MainPID')}, restarts {int(u.get('NRestarts', '0')) - restarts}, rule sent {rule_sent() - sent0} of 20")
+
+    # a lane that cannot be built again (its port now has an address): closed, refused in its record, the rest runs
+    sh("systemctl kill --signal=SIGSTOP goatrope-relay.service")
+    sh("ip link del l2b-lane0 && ip addr add 192.0.2.77/24 dev lp0")
+    sh("systemctl kill --signal=SIGCONT goatrope-relay.service")
+    time.sleep(5)
+    rec = flow_record("lane-lane0")
+    err = (rec.get("last_error") or {}).get("text", "")
+    n = l2_ping("hostA", "192.0.2.2", 3)
+    result(rec.get("state") == "refused" and "has address(es) 192.0.2.77/24" in err and n == 0,
+           "l2: a lane that cannot be built again stays closed; its record says refused and why", f"{rec.get('state')}: {err[:160]}; {n} of 3 pings")
+    sent0 = rule_sent()
+    rule_send(20, "refused-")
+    time.sleep(2.5)
+    u = unit_props()
+    result(u.get("MainPID") == pid and rule_sent() - sent0 == 20 and gr("check", "--config", CFG).returncode == 3,
+           "l2: meanwhile the relay runs on, its UDP rule forwards, and check exits 3",
+           f"pid {pid} -> {u.get('MainPID')}, rule sent {rule_sent() - sent0} of 20")
+    sh("ip addr del 192.0.2.77/24 dev lp0")
+    back = l2_wait(lambda: gr("check", "--config", CFG).returncode == 0 and l2_up("l2g-lane0"), 30, 0.5)
+    n = l2_ping("hostA", "192.0.2.2", 5)
+    result(back is not None and n == 5 and unit_props().get("MainPID") == pid,
+           "l2: once the port is free again, the lane is built again within the 10 s retry; check 0",
+           f"after {back:.1f} s, {n} of 5 pings" if back is not None else f"not back: {flow_record('lane-lane0').get('last_error')}")
 
     # the lane follows the tunnel: down within 180 s + one tick of the last handshake, up when it is fresh again
     def last_hs() -> int:

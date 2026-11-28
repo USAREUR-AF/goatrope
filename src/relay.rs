@@ -538,7 +538,13 @@ impl FlowRecords {
     }
 
     /// From the relay's running state: each UDP rule, each TCP rule and each lane.
-    fn write_running(&mut self, r: &Relay, state: &[RuleState], tcp: &[(&RelayRule, Arc<relay_tcp::Counters>)]) {
+    fn write_running(
+        &mut self,
+        r: &Relay,
+        state: &[RuleState],
+        tcp: &[(&RelayRule, Arc<relay_tcp::Counters>)],
+        lanes: &crate::l2::Supervisor,
+    ) {
         use flow_health::{Counts, Readiness};
         use std::sync::atomic::Ordering::Relaxed;
         let udp: std::collections::HashMap<String, &RuleState> = state.iter().map(|s| (crate::flow::rule_name(s.rule), s)).collect();
@@ -595,17 +601,26 @@ impl FlowRecords {
             }
             if let Some(l) = r.l2.iter().find(|l| format!("lane-{}", l.name) == f.name) {
                 let lc = crate::l2::counts(l);
+                let sup = lanes.state(r, &l.name);
                 let c = Counts {
                     messages_in: lc.from_port,
-                    failed: lc.send_failed,
+                    // each drift and each failed attempt to build it again is a failure, so the last error says why
+                    failed: lc.send_failed + sup.failures,
                     sent: vec![lc.sent],
                     replies: Some(lc.from_tunnel),
                     dropped: Some(lc.dropped),
                     identities: Some(lc.per_mac),
+                    extra: vec![("rebuilds".into(), serde_json::json!(sup.rebuilds))],
                     ..Default::default()
                 };
-                let ready = if lc.up { Readiness::Ready } else { Readiness::HeldOff };
-                return (ready, c, None);
+                // closed on its own: refused while a check before building it again fails, held off while it is rebuilt
+                let ready = match (&sup.closed, sup.refused) {
+                    (Some(_), true) => Readiness::Refused,
+                    (Some(_), false) => Readiness::HeldOff,
+                    (None, _) if lc.up => Readiness::Ready,
+                    (None, _) => Readiness::HeldOff,
+                };
+                return (ready, c, sup.closed);
             }
             (Readiness::Waiting, Counts { sent: vec![0; f.to.len()], ..Default::default() }, None)
         });
@@ -843,7 +858,8 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
         .flat_map(|(i, s)| std::iter::once((i, None)).chain((0..s.outs.len()).map(move |k| (i, Some(k)))))
         .collect();
     health(r, &state, &tcp, &proxies, &bound_to, &kernel)?; // at once, so a service manager sees it running
-    records.write_running(r, &state, &tcp);
+    let mut lanes = crate::l2::Supervisor::new(r);
+    records.write_running(r, &state, &tcp, &lanes);
     let mut last = Instant::now();
     let mut path = Batched::new();
     let mut denied_log = DeniedLog(None);
@@ -926,7 +942,7 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
                 }
             }
             health(r, &state, &tcp, &proxies, &bound_to, &kernel)?;
-            records.write_running(r, &state, &tcp);
+            records.write_running(r, &state, &tcp, &lanes);
             last = Instant::now();
             let routed = routed_remotes(r);
             if !routed.is_empty() {
@@ -978,7 +994,9 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
                 stopping(format!("goatrope relay: stopping: {e}"));
                 return Ok(crate::EXIT_ERROR);
             }
-            if let Err(e) = crate::l2::tick(r) {
+            // each lane on its own: one that drifts is closed and built again, and nothing else stops (#54)
+            if let Err(e) = lanes.tick(r) {
+                crate::l2::close_all();
                 stopping(format!("goatrope relay: stopping: {e}"));
                 return Ok(crate::EXIT_ERROR);
             }
