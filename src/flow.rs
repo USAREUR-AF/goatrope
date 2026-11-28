@@ -67,6 +67,9 @@ pub enum Destination {
     PeerL2 { address: String, local: String, key: u32, transport: String },
     /// the inline bridge's other port
     TapPort { port: String },
+    /// a remote collector of an ERSPAN mirror, keyed by `session`, sent from `local` on `underlay`
+    /// (the mesh interface; the mirror needs no relay transport)
+    Collector { address: String, session: i64, local: String, underlay: String },
 }
 
 /// What is let through; everything else is dropped.
@@ -111,6 +114,8 @@ pub enum Carriage {
     RelaySocket,
     /// a GRETAP interface in a bridge
     Gretap,
+    /// tc `mirred` to an ERSPAN type II interface (a remote mirror)
+    Erspan,
 }
 
 /// Limits a flow carries.
@@ -266,6 +271,25 @@ fn tap_flows(tap: &Tap, flows: &mut Vec<Flow>) {
             accept: vec![],
         });
     }
+    for (i, m) in tap.mirrors.iter().enumerate() {
+        flows.push(Flow {
+            name: format!("mirror-{}", m.gre_key),
+            declared: format!("[[tap.mirror]] {}", i + 1),
+            from: tap_source(Some(tap), &m.ports),
+            to: vec![Destination::Collector {
+                address: m.remote.clone(),
+                session: m.gre_key,
+                local: m.local.clone(),
+                underlay: m.underlay.clone(),
+            }],
+            filter: Filter::Bpf(m.filter.clone()),
+            transform: Transform::None,
+            carriage: Carriage::Erspan,
+            replies: false,
+            limits: Limits::default(),
+            accept: vec![],
+        });
+    }
 }
 
 fn transport(r: &Relay) -> Transport {
@@ -381,6 +405,39 @@ files = 40
         assert_eq!(r.filter, Filter::Bpf("udp".into()));
         assert!(matches!(&r.to[0], Destination::Ring { files: 40, file_mb: 50, .. }));
         assert!(m.transports.is_empty() && m.link.is_none());
+    }
+
+    #[test]
+    fn a_mirror_is_its_ports_to_a_collector_carried_as_erspan() {
+        let cfg = config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/inline-mirror.toml")).unwrap();
+        let m = from_config(&cfg);
+        assert_eq!(names(&m), ["inline", "record-enxPORTA", "mirror-7"]);
+        let f = m.flow("mirror-7").unwrap();
+        assert_eq!(f.declared, "[[tap.mirror]] 1");
+        assert_eq!(f.from, Source::Tap { ports: vec!["enxPORTA".into()] });
+        assert_eq!(
+            f.to,
+            vec![Destination::Collector {
+                address: "198.51.100.20".into(),
+                session: 7,
+                local: "192.0.2.10".into(),
+                underlay: "wt0".into()
+            }]
+        );
+        assert_eq!(f.filter, Filter::Bpf("udp".into()));
+        assert_eq!((f.transform.clone(), f.carriage, f.replies), (Transform::None, Carriage::Erspan, false));
+        // no [relay]: the mirror needs no relay transport
+        assert!(m.transports.is_empty());
+
+        // two mirrors on a listen tap: one flow each, in the order declared; filter "" when absent
+        let two = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"mirror-port\"\nports = [\"enxa\", \"enxb\"]\nmanagement = \"eth0\"\n[tap.record]\nports = [\"enxa\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n\
+                   [[tap.mirror]]\nports = [\"enxa\", \"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.20\"\nsession_id = 1023\n\
+                   [[tap.mirror]]\nports = [\"enxb\"]\nunderlay = \"wt0\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.21\"\nsession_id = 0\nfilter = \"udp\"\n";
+        let m = model(two);
+        assert_eq!(names(&m), ["record-enxa", "mirror-1023", "mirror-0"]);
+        assert_eq!(m.flows[1].from, Source::Tap { ports: vec!["enxa".into(), "enxb".into()] });
+        assert_eq!(m.flows[1].filter, Filter::Bpf(String::new()));
+        assert_eq!(m.flows[2].declared, "[[tap.mirror]] 2");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod engine;
 pub mod flow;
 pub mod l2;
 pub mod link;
+pub mod mirror;
 pub mod nl;
 pub mod proxy;
 pub mod relay;
