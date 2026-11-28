@@ -7,8 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Status: measured on a lab of two virtual machines joined by a self-hosted NetBird mesh, on one
 host; no hardware link. Every relay and tap feature on main at d490104 ran across the mesh's own
-`wt0` interface (kernel WireGuard), with the counts below: 129 results, all passed. Multicast
-(ADR 0004 module 3) is not on main and is not in this run. ADR 0004's Validation asks for this
+`wt0` interface (kernel WireGuard), with the counts below: 129 results, all passed. Multicast (ADR 0004
+module 3, #60) ran on its branch: 7 of 7. ADR 0004's Validation asks for this
 run before a release.
 
 ## The lab
@@ -41,6 +41,7 @@ the lane, again with `GOATROPE_MESH_ENCAP=udp`.
 | Layer-2 lane (`l2`), encap udp | the same 15 rows: up 2.3 s after start, 20 of 20 both ways, the 1,514-byte DF-set frame 10 of 10, the declared EtherType 50 of 50, 0 of 30 and 0 of 30 dropped and counted; carries traffic 4 s after a NetBird restart; down 8 s after the remote left, up 6 s after it rejoined | `l2-udp` |
 | Remote mirror (`mirror`), encap gre | an inline tap on machine a mirrors to a goatrope listen tap (source `erspan`, underlay `wt0`) on machine b: the mirror interface sent exactly the 160 copies its filter passes; every mirrored frame arrived (30 of 30 and 30 of 30 from the two sides of the link, 50 of 50 small, 50 of 50 full-size, 30 of 30 after NetBird restarted at both ends), the 1,514-byte frames whole across MTU 1,280; 0 of 20 filtered frames and nothing else arrived | `mirror`, `mirror-arrived` |
 | Remote mirror (`mirror`), encap udp | the same 17 rows: 160 of 160 sent, every frame arrived (30, 30, 50, 50 and 30 of each), 1,514-byte frames whole, 0 of 20 filtered, nothing else | `mirror-udp`, `mirror-arrived-udp` |
+| Multicast (`multicast`), on #60's branch at 257efcb | the relay joins 239.1.2.3 on `r0` only, not on `wt0`; a group stream from the link reaches the remote over `wt0`, 50 of 50, from the relay's mesh address; a source not listed 0 of 10 and a group the rule does not name 0 of 10; the remote's datagrams arrive on the link as members of 239.1.2.5, 30 of 30, from the relay's address; `relay.health` counts 50 copies, 10 denials and 30 to the link; the group is left when the relay stops; forwarding stays off | `relay-multicast` |
 | Relay kernel path (`kernel`) | NetBird's own netfilter rules see `wt0`, so `kernel_path = true` alone is refused (exit 2, naming the rule); with `kernel_path_bypasses_netfilter = true` 50 of 50 reach the target from the relay's address, all 50 counted in `relay.health` as `kernel_to_link`, 0 failed. Under a NetBird policy that does not allow the rule's UDP port, NetBird drops it for the user-space relay (0 of 20) and the accepted bypass forwards it (20 of 20) | `relay-kernel` |
 | IP forwarding | off on `wt0`, `r0` and the lane's interfaces at every sample; NetBird as a plain peer does not turn it on | the same |
 
@@ -95,7 +96,6 @@ in [performance.md](performance.md).
 
 | Feature | Status |
 |---|---|
-| Multicast (ADR 0004 module 3) | not on main |
 | The kernel path's throughput across the mesh (`bench-kernel`) | phase written, not run |
 | Two machines on two hosts, a NetBird relay path (no P2P), a hardware link | not measured |
 
@@ -104,7 +104,7 @@ in [performance.md](performance.md).
 ```
 tests/mesh/lab.sh up
 tests/mesh/lab.sh push
-tests/mesh/lab.sh test relay relay-tcp proxy service mirror l2 policy policy-mirror policy-lane kernel bench
+tests/mesh/lab.sh test relay relay-tcp proxy service mirror l2 policy policy-mirror policy-lane multicast kernel bench
 GOATROPE_MESH_ENCAP=udp tests/mesh/lab.sh test mirror l2 policy-mirror policy-lane
 tests/mesh/lab.sh down
 ```

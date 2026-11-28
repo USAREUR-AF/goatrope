@@ -9,7 +9,7 @@ SSH on the lab's underlay; its mesh address is each rule's `remote`. The link is
 on machine a (linkhost, 192.0.2.2 and .3 on l0), joined to the relay's interface r0
 (192.0.2.50/24) by a veth pair, as in tests/netns.
 
-  sudo python3 -I tests/mesh/test_mesh.py <phase>...      phases: relay relay-tcp proxy service mirror l2 policy bench
+  sudo python3 -I tests/mesh/test_mesh.py <phase>...      phases: relay relay-tcp proxy service mirror l2 policy multicast kernel bench
   sudo python3 -I tests/mesh/test_mesh.py --b <step> <a> <b>   a step machine a runs on machine b
 
 Each phase prints one line per assertion (ok / not ok) or measurement (bench) and the run
@@ -321,6 +321,63 @@ def phase_relay() -> None:
         s.kill()
     T.result(not forwarding(), "mesh relay: IP forwarding off on wt0 and r0 (NetBird does not turn it on)", ", ".join(forwarding()))
     _ = out
+
+
+# ---------------------------------------------------------------- relay: multicast (ADR 0004 module 3) over the mesh
+
+def phase_multicast() -> None:
+    """A group stream from the link reaches the remote over wt0; the remote's datagrams arrive on the link as a group."""
+    if not hasattr(T, "MC_RECEIVER"):
+        T.result(None, "mesh multicast: not run (this tree has no multicast)")
+        return
+    topo_link()
+    T.sh("sysctl -qw net.ipv4.conf.r0.forwarding=0")
+    rcv = f"{T.WORK}/mc-receiver.py"
+    for path, text in ((rcv, T.MC_RECEIVER), (f"{T.WORK}/mc-sender.py", T.MC_SENDER)):
+        with open(path, "w") as f:
+            f.write(text)
+    subprocess.run(["ssh", "-i", B_KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "LogLevel=ERROR", f"ubuntu@{B_UNDERLAY}", f"sudo tee {TOOLS}/mc-receiver.py >/dev/null"],
+                   input=T.MC_RECEIVER, text=True, check=True)
+    T.write_cfg(relay_decl(
+        f'  {{ direction = "link-to-remote", protocol = "udp", group = "239.1.2.3", remote = "{B_IP}", listen_port = 9000, remote_port = 9000, sources = ["192.0.2.2"] }},\n'
+        f'  {{ direction = "remote-to-link", protocol = "udp", remote = "{B_IP}", listen_port = 9100, target = "239.1.2.5", target_port = 9100, ttl = 1 }},'))
+    relay = start_relay()
+    try:
+        groups = T.igmp_groups("r0")
+        T.result(groups == ["224.0.0.1", "239.1.2.3"] and "239.1.2.3" not in T.igmp_groups(WT),
+                 "mesh multicast: the relay joins the declared group on its link interface only", f"r0 {groups}, {WT} {T.igmp_groups(WT)}")
+        # link -> remote: the sensor's group stream, one copy to the remote over wt0
+        rx = b_bg(f"python3 -I {TOOLS}/mc-receiver.py {B_IP} 9000 - - 10")
+        time.sleep(1)
+        snd = f"{T.WORK}/mc-sender.py"
+        T.sh(f"ip netns exec linkhost {sys.executable} -I {snd} 192.0.2.2 239.1.2.3 9000 50 grp", check=False)
+        T.sh(f"ip netns exec linkhost {sys.executable} -I {snd} 192.0.2.3 239.1.2.3 9000 10 unlisted", check=False)
+        T.sh(f"ip netns exec linkhost {sys.executable} -I {snd} 192.0.2.2 239.1.2.4 9000 10 othergroup", check=False)
+        got = json.loads(rx.communicate(timeout=60)[0].strip() or "{}")
+        grp = got.get("grp", [])
+        T.result(len(grp) == 50 and set(grp) == {A_IP}, "mesh multicast: a group stream from the link reaches the remote over wt0",
+                 f"{len(grp)} of 50, from {sorted(set(grp))}")
+        T.result(not got.get("unlisted") and not got.get("othergroup"),
+                 "mesh multicast: a source not listed and a group the rule does not name are not forwarded",
+                 f"unlisted {len(got.get('unlisted', []))} of 10, other group {len(got.get('othergroup', []))} of 10")
+        # remote -> link: the remote's datagrams arrive on the link as the group 239.1.2.5
+        lrx = subprocess.Popen(["ip", "netns", "exec", "linkhost", sys.executable, "-I", rcv, "192.0.2.2", "9100", "239.1.2.5", "l0", "25"],
+                               stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        tool_b("udp", B_IP, A_IP, "9100", "30", "down", WT)
+        down = json.loads(lrx.communicate(timeout=60)[0].strip() or "{}").get("down", [])
+        T.result(len(down) == 30 and set(down) == {"192.0.2.50"},
+                 "mesh multicast: the remote's datagrams arrive on the link as the group, from the relay's address",
+                 f"{len(down)} of 30 received as members of 239.1.2.5")
+        time.sleep(2.5)
+        g, d = rule_row(9000), rule_row(9100)
+        T.result(g.get("to_remote") == 50 and g.get("denied") == 10 and d.get("to_link") == 30,
+                 "mesh multicast: relay.health counts the copies and the denials", f"9000 {g}; 9100 {d}")
+    finally:
+        stop_relay(relay)
+    T.result(T.igmp_groups("r0") == ["224.0.0.1"], "mesh multicast: the group is left when the relay stops", f"{T.igmp_groups('r0')}")
+    T.result(not forwarding(), "mesh multicast: IP forwarding stays off", ", ".join(forwarding()))
 
 
 # ---------------------------------------------------------------- relay: the kernel path (ADR 0006) under NetBird's rules
@@ -1183,7 +1240,7 @@ def phase_bench(kernel: bool = False) -> None:
 PHASES = {"relay": phase_relay, "relay-tcp": phase_relay_tcp, "proxy": phase_proxy, "service": phase_service,
           "mirror": phase_mirror, "l2": phase_l2, "policy": phase_policy, "policy-mirror": phase_policy_mirror,
           "policy-lane": phase_policy_lane, "l2-hold": phase_l2_hold, "transports": phase_transports, "bench": phase_bench,
-          "kernel": phase_kernel, "bench-kernel": lambda: phase_bench(kernel=True)}
+          "kernel": phase_kernel, "multicast": phase_multicast, "bench-kernel": lambda: phase_bench(kernel=True)}
 
 
 B_STEPS.update({"mirror-tags": b_mirror_tags, "mirror-arrived-quiet": b_mirror_quiet})
