@@ -188,8 +188,9 @@ impl Source {
     pub fn to_json(&self) -> Value {
         match self {
             Source::Tap { ports } => json!({"tap": ports}),
-            Source::Erspan { port, underlay, local, remote, session, version } => {
-                json!({"erspan": session, "port": port, "underlay": underlay, "local": local, "remote": remote, "version": version})
+            Source::Erspan { port, underlay, local, remote, session, version, encap } => {
+                json!({"erspan": session, "port": port, "underlay": underlay, "local": local, "remote": remote, "version": version,
+                       "encap": encap.describe()})
             }
             Source::Link { addresses, port, at } => json!({"link": addresses, "port": port, "at": at}),
             Source::Peer { address, port, transport } => json!({"peer": address, "port": port, "via": transport}),
@@ -210,9 +211,13 @@ impl Destination {
                 let a: Vec<String> = addresses.iter().map(|a| hostport(a, *port)).collect();
                 format!("peer {} over {transport}", a.join(", "))
             }
-            Destination::PeerL2 { address, key, transport, .. } => format!("lane to {address} (key {key}) over {transport}"),
+            Destination::PeerL2 { address, key, transport, encap, .. } => {
+                format!("lane to {address} (key {key}, encap {}) over {transport}", encap.describe())
+            }
             Destination::TapPort { port } => format!("tap {port}"),
-            Destination::Collector { address, session, underlay, .. } => format!("collector {address} (session {session}) by {underlay}"),
+            Destination::Collector { address, session, underlay, encap, .. } => {
+                format!("collector {address} (session {session}, encap {}) by {underlay}", encap.describe())
+            }
         }
     }
 
@@ -223,12 +228,12 @@ impl Destination {
             Destination::Component { sha256, version } => json!({"component": "first-bite", "version": version, "sha256": sha256}),
             Destination::Link { address, port } => json!({"link": address, "port": port}),
             Destination::Peer { addresses, port, transport } => json!({"peer": addresses, "port": port, "via": transport}),
-            Destination::PeerL2 { address, local, key, transport } => {
-                json!({"peer_l2": address, "local": local, "key": key, "via": transport})
+            Destination::PeerL2 { address, local, key, transport, encap } => {
+                json!({"peer_l2": address, "local": local, "key": key, "via": transport, "encap": encap.describe()})
             }
             Destination::TapPort { port } => json!({"tap": port}),
-            Destination::Collector { address, session, local, underlay } => {
-                json!({"collector": address, "session": session, "local": local, "underlay": underlay})
+            Destination::Collector { address, session, local, underlay, encap } => {
+                json!({"collector": address, "session": session, "local": local, "underlay": underlay, "encap": encap.describe()})
             }
         }
     }

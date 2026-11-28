@@ -4815,7 +4815,9 @@ def phase_l2_udp() -> None:
         n_back = l2_ping("hostB", "192.0.2.1", 10)
         if name == "udp":
             link = " ".join(sh("ip -d link show l2g-lane0", check=False).stdout.split())
-            j = check_exit(0, "l2 udp: lane up", "--json") or {}
+            settled = l2_wait(lambda: gr("check", "--config", CFG).returncode == 0, 10)  # the flow records settle after the lane
+            check_exit(0, f"l2 udp: lane up (check settled after {settled if settled is None else round(settled, 1)} s)")
+            j = json.loads(gr("check", "--config", CFG, "--json").stdout or "{}")
             fou = next((i for i in j.get("items", []) if i.get("id", "").endswith(":fou")), {})
             result(p.returncode == 0 and up is not None and f"encap-dport {FOU_LANE}" in link and fou.get("ok") is True,
                    "l2 udp: the GRETAP sends GRE in UDP to the declared port; check reports the port open",
