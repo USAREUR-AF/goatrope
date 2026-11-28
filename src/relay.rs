@@ -95,6 +95,10 @@ pub fn preflight(cfg: &Config) -> Result<(), RelayRefusal> {
         ));
     }
     crate::relay_filter::preflight(r).map_err(RelayRefusal)?;
+    let routed = routed_remotes(r);
+    if !routed.is_empty() {
+        return refuse(routed.join("; "));
+    }
     proxy::preflight(r).map_err(RelayRefusal)?;
     let addrs = nl::addresses(&r.link_interface);
     if !addrs.contains(&r.link_address) {
@@ -860,6 +864,12 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
             health(r, &state, &tcp, &proxies, &bound_to, &kernel)?;
             records.write_running(r, &state, &tcp);
             last = Instant::now();
+            let routed = routed_remotes(r);
+            if !routed.is_empty() {
+                crate::l2::close_all();
+                stopping(format!("goatrope relay: stopping: {}", routed.join("; ")));
+                return Ok(crate::EXIT_ERROR);
+            }
             let fwd = forwarding(r);
             if !fwd.is_empty() {
                 crate::l2::close_all();
@@ -910,6 +920,50 @@ fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
             }
         }
     }
+}
+
+/// Each remote the relay trusts by its source address (a rule's `remote`, a proxy's `remote`, a lane's
+/// `peer`) whose WireGuard peer on the mesh is allowed more than that one address (#41). WireGuard
+/// binds a peer's allowed IPs to its key, so a source address names one machine only when its peer
+/// is allowed that address alone; a routing peer (a NetBird network route) can send from any address
+/// in its route. A rule may accept that by name (`accept_routed_remote = true`); a lane cannot. A
+/// remote no peer holds yet is not reported: the mesh client adds peers after its interface.
+fn routed_remotes(r: &Relay) -> Vec<String> {
+    let mut out = Vec::new();
+    if r.transport != "mesh" {
+        return out; // the boundary interface is goatrope's own, its one peer allowed one address
+    }
+    let Ok(dev) = nl::wg_get(&r.remote_interface) else { return out };
+    let accepted = |remote: &str| r.rules.iter().any(|x| x.remote == remote && x.accept_routed_remote);
+    let mut seen: Vec<String> = Vec::new();
+    let mut look = |remote: &str, what: String, may_accept: bool| {
+        let Ok(ip) = remote.parse::<IpAddr>() else { return };
+        let host = if ip.is_ipv4() { 32 } else { 128 };
+        if let Some((net, cidr)) = nl::owning_route(&dev, ip) {
+            if cidr < host && !(may_accept && accepted(remote)) && !seen.contains(&what) {
+                let fix = if may_accept {
+                    "; declare accept_routed_remote = true on the rule to accept that, or give the peer a host route"
+                } else {
+                    "; a lane's far end must be allowed its one address"
+                };
+                out.push(format!(
+                    "{what} {remote} is reached through a WireGuard peer on {} allowed {net}/{cidr}, not that one address: any machine behind that peer could send as {remote}{fix}",
+                    r.remote_interface
+                ));
+                seen.push(what);
+            }
+        }
+    };
+    for rule in &r.rules {
+        look(&rule.remote, format!("the remote of the rule on {} port {}:", rule.protocol, rule.listen_port), true);
+    }
+    for p in &r.proxies {
+        look(&p.remote, format!("the remote of proxy address {}:", p.address), true);
+    }
+    for l in &r.l2 {
+        look(&l.peer, format!("the peer of lane {}:", l.name), false);
+    }
+    out
 }
 
 /// The interface's index; None when there is no such interface.
@@ -1487,7 +1541,8 @@ pub fn status(cfg: &Config) {
             ),
         };
         let from = rule.link_address.as_ref().map(|a| format!(" (on the link as proxy address {a})")).unwrap_or_default();
-        println!("  rule   {line}{from}");
+        let routed = if rule.accept_routed_remote { " (remote routed: accepted, any machine behind its peer may send as it)" } else { "" };
+        println!("  rule   {line}{from}{routed}");
         let row = health.as_ref().and_then(|(v, _)| {
             v["rules"]
                 .as_array()?

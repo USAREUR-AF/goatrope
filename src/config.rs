@@ -222,6 +222,9 @@ pub struct RelayRule {
     pub receive_buffer_kb: usize,
     /// a [[relay.proxy]] address the rule's link-side sockets bind to, instead of the relay's own (ADR 0004 §4)
     pub link_address: Option<String>,
+    /// the remote's WireGuard peer may be allowed more than its one address (a routing peer): the
+    /// operator accepts that any machine behind that peer can send as `remote` (#41)
+    pub accept_routed_remote: bool,
 }
 
 /// A local address on the link that stands for one remote machine (ADR 0004 §4).
@@ -1212,6 +1215,7 @@ fn relay(v: &Value, tap: Option<&Tap>) -> R<Relay> {
         req.extend(if l2r { ["remote_port", "sources"] } else { ["target", "target_port"] });
         let mut allowed = req.clone();
         allowed.push("link_address");
+        allowed.push("accept_routed_remote");
         if protocol == "tcp" {
             allowed.push("max_connections");
         } else {
@@ -1273,6 +1277,11 @@ fn relay(v: &Value, tap: Option<&Tap>) -> R<Relay> {
             max_connections,
             receive_buffer_kb,
             link_address: a.get("link_address").map(|v| addr(v, &format!("{aw}.link_address"))).transpose()?,
+            accept_routed_remote: match a.get("accept_routed_remote") {
+                None => false,
+                Some(toml::Value::Boolean(b)) => *b,
+                Some(_) => return err(format!("{aw}.accept_routed_remote must be true or false")),
+            },
         });
     }
     let mut seen = BTreeSet::new();

@@ -5011,6 +5011,56 @@ PHASES["mirror-arrived-udp"] = phase_mirror_arrived_udp
 PHASES["l2-udp"] = phase_l2_udp
 
 
+def phase_relay_routed() -> None:
+    """A rule's remote is trusted by its source address only when its WireGuard peer is allowed that one address
+    (#41): a peer allowed a whole network (a routing peer) is refused, unless the rule accepts it by name."""
+    for leftover in ("wg0", "u0", "r0", "grb0"):
+        sh(f"ip link del {leftover}", check=False)
+    topo_relay()
+    sh("sysctl -qw net.ipv6.conf.r0.disable_ipv6=1 net.ipv4.conf.r0.forwarding=0 net.ipv4.conf.wg0.forwarding=0 "
+       "net.ipv6.conf.all.forwarding=0")
+    allowed = subprocess.run(["wg", "pubkey"], input=open(f"{WORK}/allowed.key").read(), capture_output=True, text=True).stdout.strip()
+    sh(f"wg set wg0 peer {allowed} allowed-ips 10.99.0.0/24")  # a routing peer: the rule's remote 10.99.0.2 is inside its route
+    write_cfg(RELAY)
+    p = gr("relay", "--config", CFG)
+    result(p.returncode == 2 and "allowed 10.99.0.0/24" in p.stderr and "accept_routed_remote" in p.stderr,
+           "relay routed: refused when the remote's peer is allowed a network, not the one address", p.stderr.strip()[-200:])
+    accepted = RELAY.replace("target_port = 7000 }", "target_port = 7000, accept_routed_remote = true }") \
+        .replace("target_port = 7002 }", "target_port = 7002, accept_routed_remote = true }")
+    write_cfg(accepted)
+    relay = subprocess.Popen(GR + ["relay", "--config", CFG], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)
+    n = relay_through(10, "routed")
+    st = gr("status", "--config", CFG).stdout
+    result(relay.poll() is None and n == 10 and "remote routed: accepted" in st,
+           "relay routed: with accept_routed_remote = true it starts, forwards, and status says routed",
+           f"running {relay.poll() is None}; {n} of 10; " + " | ".join(ln.strip() for ln in st.splitlines() if "routed" in ln)[:160])
+    relay.terminate()
+    relay.wait(timeout=10)
+    # a host route at start, widened while the relay runs: it stops
+    sh(f"wg set wg0 peer {allowed} allowed-ips 10.99.0.2/32")
+    write_cfg(RELAY)
+    relay = subprocess.Popen(GR + ["relay", "--config", CFG], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)
+    running = relay.poll() is None
+    sh(f"wg set wg0 peer {allowed} allowed-ips 10.99.0.0/24")
+    try:
+        rc = relay.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        relay.kill()
+        rc = None
+    out = relay.stdout.read()
+    result(running and rc == 1 and "allowed 10.99.0.0/24" in out,
+           "relay routed: a remote's peer widened to a network while the relay runs: it stops", f"running before {running}; exit {rc}")
+    for leftover in ("wg0", "u0", "r0"):
+        sh(f"ip link del {leftover}", check=False)
+    for ns in ("remote", "linkhost"):
+        sh(f"ip netns del {ns}", check=False)
+
+
+PHASES["relay-routed"] = phase_relay_routed
+
+
 if __name__ == "__main__":
     os.makedirs(WORK, exist_ok=True)
     for name in sys.argv[1:]:

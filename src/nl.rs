@@ -410,6 +410,16 @@ pub fn owner(dev: &WgDevice, remote: IpAddr) -> Option<&WgPeer> {
         .map(|(_, p)| p)
 }
 
+/// The allowed IP (network, prefix length) by which WireGuard sends `remote` to its owner: the
+/// longest prefix of any peer that holds it. None when no peer holds it.
+pub fn owning_route(dev: &WgDevice, remote: IpAddr) -> Option<(IpAddr, u8)> {
+    dev.peers
+        .iter()
+        .flat_map(|p| p.allowed_ips.iter().copied())
+        .filter(|(net, cidr)| prefix_holds(*net, *cidr, remote))
+        .max_by_key(|(_, c)| *c)
+}
+
 /// The handshake age, in seconds, of the WireGuard peer on ifname that WireGuard would send
 /// `remote` to: the one whose allowed IPs hold it, the longest prefix first. Err says why there is none.
 pub fn handshake_age(ifname: &str, remote: IpAddr, now: i64) -> Result<i64, String> {

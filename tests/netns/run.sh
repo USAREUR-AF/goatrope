@@ -111,7 +111,7 @@ for v in "${versions[@]}"; do
 
     start "$c" "$v"
     engine_packs "$c"
-    phase "$c" "$log" listen uninstall send linked-engine send-capture components relay boundary uninstall relay-service relay-recreate relay-tcp flows units erspan proxy relay-filter fragments l2 relay-recreate-l2 relay-kernel l2-udp
+    phase "$c" "$log" listen uninstall send linked-engine send-capture components relay boundary uninstall relay-service relay-recreate relay-routed relay-tcp flows units erspan proxy relay-filter fragments l2 relay-recreate-l2 relay-kernel l2-udp
     docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl" 2>/dev/null || true
     docker rm -f "$c" >/dev/null
 
