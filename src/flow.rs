@@ -8,6 +8,8 @@
 //! declaration `config::parse` accepts, and the flows it gives are the names and parts that
 //! `check`, `status`, the per-flow health record and schema 2 build on.
 
+use serde_json::{json, Value};
+
 use crate::config::{self, Config, Relay, RelayRule, Tap};
 
 /// A named tunnel that a flow's mesh end crosses. Several flows share one.
@@ -160,6 +162,243 @@ impl Model {
     pub fn flow(&self, name: &str) -> Option<&Flow> {
         self.flows.iter().find(|f| f.name == name)
     }
+}
+
+/// An address and port as a socket address is written: `[2001:db8::1]:53` for IPv6.
+fn hostport(a: &str, p: u16) -> String {
+    if a.contains(':') {
+        format!("[{a}]:{p}")
+    } else {
+        format!("{a}:{p}")
+    }
+}
+
+impl Source {
+    /// The source in words, for `status`.
+    pub fn describe(&self) -> String {
+        match self {
+            Source::Tap { ports } => format!("tap {}", ports.join(" and ")),
+            Source::Erspan { port, remote, session, .. } => format!("erspan session {session} from {remote} on {port}"),
+            Source::Link { addresses, port, at } => format!("link {} to {}", addresses.join(", "), hostport(at, *port)),
+            Source::Peer { address, port, transport } => format!("peer {address} to port {port} over {transport}"),
+            Source::Port { interface } => format!("port {interface}"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Source::Tap { ports } => json!({"tap": ports}),
+            Source::Erspan { port, underlay, local, remote, session, version } => {
+                json!({"erspan": session, "port": port, "underlay": underlay, "local": local, "remote": remote, "version": version})
+            }
+            Source::Link { addresses, port, at } => json!({"link": addresses, "port": port, "at": at}),
+            Source::Peer { address, port, transport } => json!({"peer": address, "port": port, "via": transport}),
+            Source::Port { interface } => json!({"port": interface}),
+        }
+    }
+}
+
+impl Destination {
+    /// The destination in words, for `status` and as the key of its count in the health record.
+    pub fn describe(&self) -> String {
+        match self {
+            Destination::Ring { directory, files, file_mb } => format!("ring {directory} ({files} x {file_mb} MB)"),
+            Destination::Send(d) => d.url.clone(),
+            Destination::Component { version, .. } => format!("first-bite {version}"),
+            Destination::Link { address, port } => format!("link {}", hostport(address, *port)),
+            Destination::Peer { addresses, port, transport } => {
+                let a: Vec<String> = addresses.iter().map(|a| hostport(a, *port)).collect();
+                format!("peer {} over {transport}", a.join(", "))
+            }
+            Destination::PeerL2 { address, key, transport, .. } => format!("lane to {address} (key {key}) over {transport}"),
+            Destination::TapPort { port } => format!("tap {port}"),
+            Destination::Collector { address, session, underlay, .. } => format!("collector {address} (session {session}) by {underlay}"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Destination::Ring { directory, files, file_mb } => json!({"ring": directory, "files": files, "file_mb": file_mb}),
+            Destination::Send(d) => json!({"send": d.url}),
+            Destination::Component { sha256, version } => json!({"component": "first-bite", "version": version, "sha256": sha256}),
+            Destination::Link { address, port } => json!({"link": address, "port": port}),
+            Destination::Peer { addresses, port, transport } => json!({"peer": addresses, "port": port, "via": transport}),
+            Destination::PeerL2 { address, local, key, transport } => {
+                json!({"peer_l2": address, "local": local, "key": key, "via": transport})
+            }
+            Destination::TapPort { port } => json!({"tap": port}),
+            Destination::Collector { address, session, local, underlay } => {
+                json!({"collector": address, "session": session, "local": local, "underlay": underlay})
+            }
+        }
+    }
+}
+
+impl Filter {
+    pub fn describe(&self) -> String {
+        match self {
+            Filter::Everything => "every frame".into(),
+            Filter::Bpf(e) if e.is_empty() => "every frame".into(),
+            Filter::Bpf(e) => format!("bpf {}", config::pystr(e)),
+            Filter::Match(m) => {
+                let mut w = vec![m.protocol.clone()];
+                for (k, v) in [("src", &m.src), ("dst", &m.dst)] {
+                    if let Some(v) = v {
+                        w.push(format!("{k} {v}"));
+                    }
+                }
+                for (k, v) in [("src_port", m.src_port), ("dst_port", m.dst_port)] {
+                    if let Some(v) = v {
+                        w.push(format!("{k} {v}"));
+                    }
+                }
+                w.join(" ")
+            }
+            Filter::Protocol(p) => p.clone(),
+            Filter::Layer2 { ethertypes, macs } => {
+                let e: Vec<String> = ethertypes.iter().map(|e| format!("0x{e:04x}")).collect();
+                format!("ethertypes {}; macs {}", e.join(", "), macs.join(", "))
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Filter::Everything => json!({"everything": true}),
+            Filter::Bpf(e) => json!({"bpf": e}),
+            Filter::Match(m) => json!({"protocol": m.protocol, "src": m.src, "dst": m.dst, "src_port": m.src_port, "dst_port": m.dst_port}),
+            Filter::Protocol(p) => json!({"protocol": p}),
+            Filter::Layer2 { ethertypes, macs } => {
+                let e: Vec<String> = ethertypes.iter().map(|e| format!("0x{e:04x}")).collect();
+                json!({"ethertypes": e, "macs": macs})
+            }
+        }
+    }
+}
+
+impl Transform {
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            Transform::None => None,
+            Transform::Convert(c) => Some(format!("convert {} to {}", c.from_format, c.to_format)),
+            Transform::Decode { version, .. } => Some(format!("decode with first-bite {version}")),
+            Transform::Relay { appear_as: Some(a) } => Some(format!("relayed, on the link as {a}")),
+            Transform::Relay { appear_as: None } => Some("relayed".into()),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Transform::None => Value::Null,
+            Transform::Convert(c) => json!({"convert": {"from": c.from_format, "to": c.to_format, "packs_sha256": c.sha256}}),
+            Transform::Decode { sha256, version } => json!({"decode": {"version": version, "sha256": sha256}}),
+            Transform::Relay { appear_as } => json!({"relay": {"appear_as": appear_as}}),
+        }
+    }
+}
+
+impl Carriage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Carriage::InlineBridge => "inline-bridge",
+            Carriage::RecordRing => "record-ring",
+            Carriage::Capture => "capture",
+            Carriage::Decoder => "decoder",
+            Carriage::RelaySocket => "relay-socket",
+            Carriage::Gretap => "gretap",
+            Carriage::Erspan => "erspan",
+            Carriage::Kernel => "kernel-path",
+        }
+    }
+}
+
+/// Where per-flow health records are kept (docs/adr/0007-one-flow-model.md).
+pub const HEALTH_DIR: &str = "/var/lib/goatrope/flows";
+
+impl Flow {
+    /// The goatrope role whose program carries the flow.
+    pub fn role(&self) -> &'static str {
+        match self.carriage {
+            Carriage::InlineBridge | Carriage::RecordRing | Carriage::Erspan => "tap",
+            Carriage::Capture => "send",
+            Carriage::Decoder => "decode",
+            Carriage::RelaySocket | Carriage::Kernel | Carriage::Gretap => "relay",
+        }
+    }
+
+    /// The flow's health record, when goatrope's own program carries it: the relay (its rules and
+    /// lanes) and decode-and-send write one. The inline bridge and a remote mirror are the
+    /// kernel's, a recording is tcpdump's and a decoder is first-bite's: they have none.
+    pub fn health_path(&self) -> Option<String> {
+        match self.role() {
+            "relay" | "send" => Some(format!("{HEALTH_DIR}/{}.health", self.name)),
+            _ => None,
+        }
+    }
+
+    /// The flow in one line of words, for `status`.
+    pub fn describe(&self) -> String {
+        let to: Vec<String> = self.to.iter().map(Destination::describe).collect();
+        let mut w = format!("from {} to {}; {}", self.from.describe(), to.join(", "), self.filter.describe());
+        if let Some(t) = self.transform.describe() {
+            w.push_str(&format!("; {t}"));
+        }
+        w.push_str(if self.replies { "; replies" } else { "; no replies" });
+        if !self.accept.is_empty() {
+            w.push_str(&format!("; accepted: {}", self.accept.join(", ")));
+        }
+        w
+    }
+
+    /// The flow's row in `goatrope flows --json`: the declared-link manifest goat's registry imports
+    /// (goatcore ADR 1260 §1).
+    pub fn manifest(&self, link_id: &str, declaration: &str) -> Value {
+        json!({
+            "name": self.name,
+            "link_id": link_id,
+            "declared": self.declared,
+            "owner": {"role": self.role(), "declaration": declaration},
+            "from": self.from.to_json(),
+            "to": self.to.iter().map(Destination::to_json).collect::<Vec<_>>(),
+            "filter": self.filter.to_json(),
+            "transform": self.transform.to_json(),
+            "carriage": self.carriage.as_str(),
+            "replies": self.replies,
+            "limits": {"max_connections": self.limits.max_connections, "receive_buffer_kb": self.limits.receive_buffer_kb},
+            "accept": self.accept,
+            "health": self.health_path(),
+        })
+    }
+}
+
+/// This machine's name, as the link id carries it: `goatrope/<host>/<flow>`.
+pub fn host() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".into())
+}
+
+pub fn link_id(host: &str, flow: &str) -> String {
+    format!("goatrope/{host}/{flow}")
+}
+
+/// `goatrope flows --json`: every declared flow, in the order declared.
+pub fn manifest(cfg: &Config) -> Value {
+    let m = from_config(cfg);
+    let h = host();
+    json!({
+        "goatrope": crate::version(),
+        "config": cfg.path,
+        "host": h,
+        "transports": m.transports.iter().map(|t| json!({"name": t.name, "interface": t.interface, "kind": match &t.kind {
+            TransportKind::Mesh => json!("mesh"),
+            TransportKind::Boundary { peer_address, peer_endpoint } => json!({"boundary": {"peer_address": peer_address, "peer_endpoint": peer_endpoint}}),
+        }})).collect::<Vec<_>>(),
+        "link": m.link.as_ref().map(|l| json!({"interface": l.interface, "address": l.address})),
+        "flows": m.flows.iter().map(|f| f.manifest(&link_id(&h, &f.name), &cfg.path)).collect::<Vec<_>>(),
+    })
 }
 
 /// The flows of a schema 1 declaration, in the order declared: the tap's, then each `[[send]]`,
@@ -638,5 +877,36 @@ allow = [
         assert_eq!(f.from, Source::Tap { ports: vec!["enxa".into()] });
         assert_eq!(f.filter, Filter::Bpf("udp port 9".into()));
         assert_eq!(f.carriage, Carriage::Decoder);
+    }
+
+    #[test]
+    fn the_manifest_names_each_flow_its_owner_and_record() {
+        let cfg = config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/send.toml")).unwrap();
+        let v = manifest(&cfg);
+        let rows = v["flows"].as_array().unwrap();
+        let m = from_config(&cfg);
+        assert_eq!(rows.len(), m.flows.len());
+        for (row, f) in rows.iter().zip(&m.flows) {
+            assert_eq!(row["name"], f.name.as_str());
+            assert_eq!(row["link_id"], format!("goatrope/{}/{}", v["host"].as_str().unwrap(), f.name));
+            assert_eq!(row["owner"]["role"], f.role());
+            match f.role() {
+                "send" | "relay" => assert_eq!(row["health"], format!("{HEALTH_DIR}/{}.health", f.name)),
+                _ => assert!(row["health"].is_null()),
+            }
+        }
+        assert!(rows.iter().any(|r| r["owner"]["role"] == "send"));
+    }
+
+    #[test]
+    fn a_flow_in_words() {
+        let m = model(RELAY);
+        assert_eq!(m.flows[1].describe(), "from peer 203.0.113.20 to port 40002 over mesh to link 192.0.2.10:40002; udp; relayed; replies");
+        assert_eq!(
+            m.flows[2].describe(),
+            "from link 192.0.2.10, 192.0.2.11 to 192.0.2.50:40000 to peer 203.0.113.20:9000 over mesh; udp; relayed; replies"
+        );
+        let lane = from_config(&config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/relay-l2.toml")).unwrap());
+        assert!(lane.flow("lane-lane0").unwrap().describe().ends_with("; accepted: layer2"));
     }
 }

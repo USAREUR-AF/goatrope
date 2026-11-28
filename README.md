@@ -119,7 +119,9 @@ remote mirror (`inline-mirror.toml`).
 
 The tables above are schema 1. [ADR 0007](docs/adr/0007-one-flow-model.md) (Accepted) makes
 every path a flow with a source, a destination, a filter, a transform and a carriage, keeps
-schema 1 accepted through 1.x, and adds a per-flow health record; nothing of it is built.
+schema 1 accepted through 1.x, and adds a per-flow health record. Built: the flows, `goatrope
+flows`, the per-flow health record and the per-flow `check` and `status` blocks; schema 2 and
+per-flow supervision are designed, not built.
 
 ## Commands
 
@@ -127,15 +129,29 @@ schema 1 accepted through 1.x, and adds a per-flow health record; nothing of it 
 |---|---|
 | `goatrope install` | applies the declaration. Refuses, changing nothing, when the OS is not Ubuntu 24.04 or 26.04, a port is missing, wireless, in another bridge, carries a VLAN or other device, holds an address, carries the default route, the operator's session or any established connection (link-local ones included), when the rings (one per recorded port) and file destinations do not fit on disk, or when the state file of an earlier install is unreadable. For a `[[tap.mirror]]`: when the underlay is missing or does not hold `local`, the route to `remote` does not leave by the underlay, or tcpdump cannot compile the filter |
 | `goatrope deploy [--dry-run]` | `install`, only when the machine does not already have this software and declaration and match it. With `--dry-run`, makes every refusal and changes nothing. [docs/deploy.md](docs/deploy.md): the Ansible play that runs it from a verified release file |
-| `goatrope status` | the mode in plain words, each port's carrier and speed, the bridge, each mirror and the packets it has sent, each recorder and its ring, each send and decoder, the relay's rules and counters, and the check result |
+| `goatrope status` | the mode in plain words, each port's carrier and speed, the bridge, each mirror and the packets it has sent, each recorder and its ring, each send and decoder, the relay's rules and counters, a block per flow (its state, from and to in words, its counts, last message and last error), and the check result |
 | `goatrope check [--json]` | compares the machine with the declaration. Exit **0** matches, **3** differs, anything else is an error (2: invalid or unreadable declaration) |
-| `goatrope uninstall [--purge]` | removes every unit, network file, sysctl and watchdog drop-in install wrote, `relay.health` and the relay's boundary interface, deletes the bridge and each mirror's interface and tc filters (the operator's own tc filters stay), and restores each port's offloads, EEE, speed, ARP, IPv6 and up/down state as install found them. Keeps the declaration and recordings unless `--purge` |
+| `goatrope uninstall [--purge]` | removes every unit, network file, sysctl and watchdog drop-in install wrote, `relay.health`, the per-flow health records and the relay's boundary interface, deletes the bridge and each mirror's interface and tc filters (the operator's own tc filters stay), and restores each port's offloads, EEE, speed, ARP, IPv6 and up/down state as install found them. Keeps the declaration and recordings unless `--purge` |
 | `goatrope validate` | checks the declaration alone |
+| `goatrope flows [--json]` | the declaration's flows ([ADR 0007](docs/adr/0007-one-flow-model.md)), one line each in words; `--json` prints the declared-link manifest goat's link registry imports: each flow's name, link id, owner, source, destinations, filter, transform and health record path |
 | `goatrope relay` | runs the relay in the foreground (`install` runs it as `goatrope-relay.service`) |
 | `goatrope relay-kernel-off` | removes every filter of the relay's kernel path, on any interface, with no declaration needed; the relay unit runs it after the relay stops |
 | `goatrope packs-digest PACKS FROM TO` | prints the `version` and `packs_sha256` a `convert` with the linked engine declares for those packs |
 | `goatrope l2 down` | closes every layer-2 lane (takes its GRETAP interface down); the relay unit runs it whenever the relay stops |
 | `goatrope boundary key\|sheet\|up\|check\|down` | the relay's boundary interface (`transport = "boundary"`): make the key, print what the boundary point needs, bring it up, check it (exit 0 or 3), remove it |
+
+## Per-flow health records
+
+Each flow that a goatrope program carries has a health record, rewritten every 2 s, in the
+fields of goat's link-health record: `state` (`flowing`, `idle`, `waiting`, `held-off`,
+`refused`), `messages_in`, `converted`, `failed`, `sent` per destination, `last_message`,
+`last_error` and a `summary` (messages per second over 10 s, declared senders seen in the last
+60 s). goatrope's own counters (replies, denied, dropped, and the carrier's) are under
+`goatrope`. The relay writes `/var/lib/goatrope/flows/<rule or lane>.health`; each `[[send]]`
+writes its own, which `flows/send-<name>.health` links to. A record older than 10 s is a stopped
+flow: `check` has one item per such flow, `flow:<name>:health`, and `check --json` names its
+flow. Relay rules are named `relay-<protocol>-<port>` (`relay-<protocol>-link-<port>` for a rule
+that listens on the link), lanes `lane-<name>`, sends `send-<name>`.
 
 ## What the tap sets, and what `check` reads
 

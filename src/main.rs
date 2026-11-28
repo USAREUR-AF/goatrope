@@ -17,6 +17,7 @@ goatrope command line.
   goatrope check     [--config PATH] [--json]  exit 0: matches the declaration; 3: differs; other: error
   goatrope uninstall [--purge]                 remove everything install wrote and restore the ports
   goatrope validate  [--config PATH]           check the declaration alone, without touching the machine
+  goatrope flows     [--config PATH] [--json]  the declaration's flows (ADR 0007); --json: the declared-link manifest
   goatrope relay     [--config PATH]           run the relay in the foreground (install runs it as a service)
   goatrope l2 down                             close every layer-2 lane (the relay unit runs it when the relay stops)
   goatrope boundary  key|sheet|up|check|down [--config PATH]
@@ -104,7 +105,7 @@ fn refused(e: tap::Refusal) -> i32 {
 
 fn run(verb: &str, rest: &[String]) -> i32 {
     let (allowed, npos): (&[&str], usize) = match verb {
-        "check" => (&["--json"], 0),
+        "check" | "flows" => (&["--json"], 0),
         "deploy" => (&["--dry-run"], 0),
         "uninstall" => (&["--purge"], 0),
         "run-send" => (&[], 1),
@@ -139,6 +140,16 @@ fn run(verb: &str, rest: &[String]) -> i32 {
         "validate" => {
             println!("{}: valid", a.config);
             println!("{}", banner(&cfg));
+            return EXIT_OK;
+        }
+        "flows" => {
+            if flag("--json") {
+                println!("{}", serde_json::to_string_pretty(&goatrope::flow::manifest(&cfg)).unwrap_or_default());
+            } else {
+                for f in goatrope::flow::from_config(&cfg).flows {
+                    println!("{:<22} {}", f.name, f.describe());
+                }
+            }
             return EXIT_OK;
         }
         "run-send" => return send::run_send(&cfg, &a.pos[0]),
@@ -428,7 +439,8 @@ fn main() {
             EXIT_OK
         }
         Some(
-            v @ ("validate" | "install" | "deploy" | "status" | "check" | "uninstall" | "apply-ports" | "run-send" | "verify-component"),
+            v @ ("validate" | "flows" | "install" | "deploy" | "status" | "check" | "uninstall" | "apply-ports" | "run-send"
+            | "verify-component"),
         ) => run(v, &args[1..]),
         Some("relay") => relay_cmd(&args[1..]),
         Some("relay-kernel-off") => relay_kernel_off(&args[1..]),

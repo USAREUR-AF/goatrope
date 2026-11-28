@@ -600,6 +600,11 @@ pub fn run_send(cfg: &Config, name: &str) -> i32 {
     let _ = std::io::stdout().flush();
     let mut buf = vec![0u8; 65535];
     let mut timings = crate::engine::Timings::default();
+    // the flow's health record (docs/adr/0007-one-flow-model.md)
+    let flow = crate::flow::from_config(cfg).flows.into_iter().find(|f| f.name == format!("send-{name}"));
+    let (host, record) = (crate::flow::host(), crate::flow_health::send_record(name));
+    let mut tracker = crate::flow_health::Tracker::default();
+    let (mut n_converted, mut per_dest, mut last_error) = (0u64, vec![0u64; sinks.len()], None::<String>);
     loop {
         let now = now_f64();
         if now - last_hb >= 2.0 {
@@ -618,6 +623,18 @@ pub fn run_send(cfg: &Config, name: &str) -> i32 {
             // a full disk: keep forwarding; check reports the stale heartbeat
             if let Err(e) = write_heartbeat(&health, matched, sent, errors, now, &extra) {
                 println!("heartbeat: {}", strerror(&e));
+            }
+            if let Some(f) = &flow {
+                let c = crate::flow_health::Counts {
+                    messages_in: matched,
+                    converted: converter.as_ref().map(|_| n_converted),
+                    failed: errors,
+                    sent: per_dest.clone(),
+                    ..Default::default()
+                };
+                tracker.update(now, &c, last_error.as_deref());
+                let v = crate::flow_health::record(f, &host, &cfg.path, now, crate::flow_health::Readiness::Ready, &c, &tracker);
+                let _ = crate::flow_health::write(&record, &v); // the heartbeat's error, if any, is already printed
             }
         }
         let Some(n) = sock.recv(&mut buf) else {
@@ -642,9 +659,13 @@ pub fn run_send(cfg: &Config, name: &str) -> i32 {
         });
         let out = match converted {
             Some(r) => match r {
-                Ok(o) => o,
+                Ok(o) => {
+                    n_converted += 1;
+                    o
+                }
                 Err(e) => {
                     errors += 1;
+                    last_error = Some(format!("convert failed: {e}"));
                     println!("convert failed: {e}");
                     let _ = std::io::stdout().flush();
                     continue;
@@ -652,11 +673,15 @@ pub fn run_send(cfg: &Config, name: &str) -> i32 {
             },
             None => d.payload.clone(),
         };
-        for sink in sinks.iter_mut() {
+        for (k, sink) in sinks.iter_mut().enumerate() {
             match sink.send(&out, &meta) {
-                Ok(()) => sent += 1,
+                Ok(()) => {
+                    sent += 1;
+                    per_dest[k] += 1;
+                }
                 Err(e) => {
                     errors += 1;
+                    last_error = Some(format!("{}: {e}", sink.d.url));
                     println!("{}: {e}", sink.d.url);
                     let _ = std::io::stdout().flush();
                 }

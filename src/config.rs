@@ -16,7 +16,7 @@ use toml::{Table, Value};
 pub const DEFAULT_PATH: &str = "/etc/goatrope/goatrope.toml";
 pub const RECORD_DIR: &str = "/var/lib/goatrope/record";
 /// goatrope's own directories under /var/lib/goatrope; a recording directory may not be one of them.
-pub const RESERVED_DIRS: [&str; 4] = ["send", "components", "state.json", "relay.health"];
+pub const RESERVED_DIRS: [&str; 5] = ["send", "components", "state.json", "relay.health", "flows"];
 pub const SOURCES: [&str; 4] = ["copper-tap", "mirror-port", "bypass-relay", "erspan"];
 pub const NETBIRD_PORT: i64 = 51820;
 

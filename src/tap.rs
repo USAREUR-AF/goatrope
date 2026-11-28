@@ -914,6 +914,7 @@ pub fn install(cfg: &Config) -> R<()> {
     for (path, content) in &files {
         su::write_file(path, content, *modes.get(path).unwrap_or(&0o644)).map_err(io)?;
     }
+    crate::flow_health::link_send_records(cfg).map_err(io)?;
     let want_units = all_units(cfg);
     if let Some(old) = state["units"].as_array() {
         for u in old.iter().filter_map(|v| v.as_str()) {
@@ -1013,6 +1014,7 @@ pub fn uninstall(purge: bool) -> R<()> {
     if let Err(e) = crate::kpath::detach_all() {
         println!("{e}");
     }
+    crate::flow_health::remove_all();
     if su::nm_active() {
         su::run(&["nmcli", "general", "reload", "conf"]);
     }
@@ -1200,6 +1202,10 @@ fn purge_leftovers() {
             removed.push(f);
         }
     }
+    if Path::new(crate::flow::HEALTH_DIR).is_dir() {
+        crate::flow_health::remove_all();
+        removed.push(crate::flow::HEALTH_DIR.to_string());
+    }
     // /var/lib/private, when it was made for goatrope's dynamic users (the plain uninstall left a mark)
     if Path::new(PRIVATE_MADE).exists() {
         remove(PRIVATE_MADE);
@@ -1295,6 +1301,7 @@ pub fn check(cfg: &Config) -> Vec<Item> {
         if crypt { "dm-crypt" } else { "not encrypted (or not detected)" },
     );
     items.extend(send::check(cfg));
+    items.extend(crate::flow_health::check(cfg));
     items
 }
 
@@ -1595,7 +1602,12 @@ pub fn check_json(cfg: &Config, items: &[Item], bad: bool) -> String {
             json_pretty(&i.want, 3, &mut w);
             let mut h = String::new();
             json_pretty(&i.have, 3, &mut h);
-            json_object(&[("id", send::json_str(&i.id)), ("ok", ok), ("want", w), ("have", h)], 2)
+            let mut fields = vec![("id", send::json_str(&i.id)), ("ok", ok), ("want", w), ("have", h)];
+            // a per-flow item names its flow (docs/adr/0007-one-flow-model.md)
+            if let Some(name) = i.id.strip_prefix("flow:").and_then(|r| r.rsplit_once(':')).map(|(n, _)| n) {
+                fields.insert(1, ("flow", send::json_str(name)));
+            }
+            json_object(&fields, 2)
         })
         .collect();
     let items_s = if rendered.is_empty() {
@@ -1628,6 +1640,7 @@ pub fn status(cfg: &Config) -> i32 {
         crate::l2::status(cfg);
     }
     send::status(cfg);
+    crate::flow_health::status(cfg);
     let items = check(cfg);
     let bad = items.iter().filter(|i| i.ok == Some(false)).count();
     if bad == 0 {
