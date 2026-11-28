@@ -2222,6 +2222,7 @@ local = "203.0.113.10"
 remote = "203.0.113.1"
 session_id = 100
 version = 1
+encap = "gre"
 [tap.record]
 ports = ["grspan0"]
 filter = ""
@@ -3490,6 +3491,7 @@ key = 4242
 accept_layer2 = true
 ethertypes = ["0x0806", "0x0800", "0x88b5"]
 macs = ["02:00:00:00:b0:01"]
+encap = "gre"
 """
 L2_B = (L2_A.replace('"wgl0"', '"wgl1"').replace('"l2d0"', '"l2d1"').replace('remote = "203.0.113.2"', 'remote = "203.0.113.1"')
         .replace('peer = "203.0.113.2"', 'peer = "203.0.113.9"').replace('local = "203.0.113.1"', 'local = "203.0.113.2"')
@@ -4487,6 +4489,7 @@ local = "203.0.113.2"
 remote = "203.0.113.1"
 session_id = {MIRROR_SESSION}
 version = 1
+encap = "gre"
 [tap.record]
 ports = ["grspan0"]
 filter = ""
@@ -4502,6 +4505,7 @@ local = "203.0.113.1"
 remote = "203.0.113.2"
 session_id = {MIRROR_SESSION}
 filter = "not udp port 9999"
+encap = "gre"
 """
 
 # What the tap machine sends, and so what the collector must (or must not) receive.
@@ -4704,6 +4708,141 @@ def phase_mirror_arrived() -> None:
 PHASES["mirror-collector"] = phase_mirror_collector
 PHASES["mirror"] = phase_mirror
 PHASES["mirror-arrived"] = phase_mirror_arrived
+
+
+# ---------------------------------------------------------------- encap = "udp": GRE in UDP (ADR 0004, Amendment)
+# A mesh policy that allows UDP but not every protocol drops GRE (IP protocol 47). In namespaces such a
+# policy is a tc filter on the WireGuard interface's ingress that drops protocol 47.
+
+FOU_MIRROR, FOU_LANE = 4790, 4791
+
+
+def drop_gre(dev: str, ns: str | None = None) -> None:
+    pre = f"ip netns exec {ns} " if ns else ""
+    sh(f"{pre}tc qdisc add dev {dev} clsact", check=False)
+    # u32: flower does not parse packets on WireGuard's interface, which has no link-layer header
+    sh(f"{pre}tc filter add dev {dev} ingress pref 47 protocol ip u32 match ip protocol 47 0xff action drop")
+
+
+def gre_dropped(dev: str, ns: str | None = None) -> int:
+    pre = f"ip netns exec {ns} " if ns else ""
+    out = sh(f"{pre}tc -s filter show dev {dev} ingress pref 47", check=False).stdout
+    # "Sent <bytes> bytes <packets> pkt" on the action's statistics line
+    return sum(int(w[w.index("bytes") + 1]) for w in (ln.split() for ln in out.splitlines()) if w[:1] == ["Sent"] and "bytes" in w)
+
+
+def phase_mirror_collector_udp() -> None:
+    """The collector again, with encap = "udp": it opens the Foo-over-UDP port; GRE itself is dropped on wg0."""
+    write_cfg(COLLECTOR.replace('encap = "gre"', f'encap = "udp"\nudp_port = {FOU_MIRROR}'))
+    stand_in_watchdog()
+    p = gr("install", "--config", CFG)
+    result(p.returncode == 0, "mirror udp collector: install (listen, source erspan, encap udp)",
+           f"exit {p.returncode}: {(p.stdout + p.stderr).strip()[-300:]}")
+    j = check_exit(0, "mirror udp collector after install", "--json") or {}
+    fou = next((i for i in j.get("items", []) if i.get("id") == f"erspan-fou:{FOU_MIRROR}"), {})
+    result(fou.get("ok") is True and os.path.exists("/etc/modules-load.d/goatrope-fou.conf"),
+           "mirror udp collector: check reports the Foo-over-UDP port open; fou loads at boot", str(fou.get("have")))
+    drop_gre("wg0")
+    wait_packet_sockets("grspan0", 1)
+
+
+def phase_mirror_udp() -> None:
+    """The tap machine: a listen tap whose mirror is encap = "udp", to the collector that drops GRE."""
+    wg_up("203.0.113.1", "203.0.113.2")
+    topo_listen()
+    stand_in_watchdog()
+    table = MIRROR_TABLE.replace('encap = "gre"', f'encap = "udp"\nudp_port = {FOU_MIRROR}')
+    for bad, want, name in ((table.replace(f"udp_port = {FOU_MIRROR}\n", ""), "needs udp_port", "encap udp without udp_port"),
+                            (MIRROR_TABLE.replace('encap = "gre"\n', ""), "missing required key(s) encap", "no encap (there is no default)")):
+        p = gr("validate", "--config", write_cfg(LISTEN + bad))
+        result(p.returncode == 2 and want in p.stderr, f"mirror udp: refused: {name}", p.stderr.strip()[-140:])
+    write_cfg(LISTEN + table)
+    p = gr("install", "--config", CFG)
+    result(p.returncode == 0, "mirror udp: install (listen tap, mirror of tp0 in UDP)", f"exit {p.returncode}: {(p.stdout + p.stderr).strip()[-300:]}")
+    link = " ".join(sh(f"ip -d link show goatrope-m{MIRROR_SESSION}", check=False).stdout.split())
+    result(f"encap fou" in link and f"encap-dport {FOU_MIRROR}" in link and "nopmtudisc" in link,
+           "mirror udp: the ERSPAN interface sends GRE in UDP to the declared port", link[link.find("erspan"):][:200])
+    check_exit(0, "mirror udp after install")
+    inject_udp("feed", "f0", MIRROR_SENT["SM"], b"US", 5000, 80, False)
+    inject_udp("feed", "f0", MIRROR_SENT["BG"], b"UB", 5001, 1514, True)
+    time.sleep(2)
+    p = gr("uninstall", "--purge")
+    result(p.returncode == 0 and not os.path.exists(f"/sys/class/net/goatrope-m{MIRROR_SESSION}"),
+           "mirror udp: uninstall removes the interface", p.stdout.strip()[-160:])
+
+
+def phase_mirror_arrived_udp() -> None:
+    """Back on the collector: the mirror arrived in UDP although GRE is dropped on wg0."""
+    time.sleep(3)
+    flush_recorders(["grspan0"])
+    frames = ring_frames("grspan0")
+    us, ub = tagged(frames, b"US"), tagged(frames, b"UB")
+    big = [f for f in frames if MAGIC + b"UB" in f]
+    result(us == set(range(MIRROR_SENT["SM"])) and ub == set(range(MIRROR_SENT["BG"])),
+           "mirror udp collector: every mirrored frame arrived in UDP while GRE is dropped on wg0",
+           f"{len(us)} of {MIRROR_SENT['SM']} small, {len(ub)} of {MIRROR_SENT['BG']} full-size; GRE packets dropped on wg0: {gre_dropped('wg0')}")
+    result(len(big) == MIRROR_SENT["BG"] and all(len(f) == 1514 for f in big),
+           "mirror udp collector: 1,500-byte frames arrived whole across a WireGuard MTU of 1,280",
+           f"lengths {sorted(set(len(f) for f in big))}")
+    p = gr("uninstall", "--purge")
+    open_after = "4790" in sh("ip fou show", check=False).stdout
+    result(p.returncode == 0 and not open_after, "mirror udp collector: uninstall closes the Foo-over-UDP port", f"open after: {open_after}")
+
+
+def phase_l2_udp() -> None:
+    """A lane with encap = "udp": GRETAP in UDP crosses where GRE is dropped; the same lane in GRE does not."""
+    topo_l2()
+    sh("sysctl -qw net.ipv6.conf.lp0.disable_ipv6=1")
+    sh("ip netns exec endB sysctl -qw net.ipv6.conf.lp1.disable_ipv6=1")
+    for pre in ("", "ip netns exec endB "):
+        for k in ("iptables", "ip6tables", "arptables"):
+            sh(f"{pre}sysctl -qw net.bridge.bridge-nf-call-{k}=0", check=False)
+    sh("ip link set wgl0 mtu 1280 && ip -n endB link set wgl1 mtu 1280")
+    drop_gre("wgl0")
+    drop_gre("wgl1", "endB")
+    if os.path.exists("/var/lib/goatrope/relay.health"):
+        os.remove("/var/lib/goatrope/relay.health")
+    udp = f'encap = "udp"\nudp_port = {FOU_LANE}'
+    for name, enc in (("udp", udp), ("gre", 'encap = "gre"')):
+        write_cfg(L2_B.replace('encap = "gre"', enc), CFG_B)
+        write_cfg(L2_A.replace('encap = "gre"', enc))
+        p = gr("install", "--config", CFG)
+        relay_b = subprocess.Popen(["ip", "netns", "exec", "endB"] + GR + ["relay", "--config", CFG_B],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        up = l2_wait(lambda: l2_up("l2g-lane0") and l2_up("l2g-lane0", "endB"), 60)
+        n = l2_ping("hostA", "192.0.2.2", 10)
+        big = l2_ping("hostA", "192.0.2.2", 10, 1472)
+        n_back = l2_ping("hostB", "192.0.2.1", 10)
+        if name == "udp":
+            link = " ".join(sh("ip -d link show l2g-lane0", check=False).stdout.split())
+            j = check_exit(0, "l2 udp: lane up", "--json") or {}
+            fou = next((i for i in j.get("items", []) if i.get("id", "").endswith(":fou")), {})
+            result(p.returncode == 0 and up is not None and f"encap-dport {FOU_LANE}" in link and fou.get("ok") is True,
+                   "l2 udp: the GRETAP sends GRE in UDP to the declared port; check reports the port open",
+                   f"install {p.returncode}; {link[link.find('gretap'):][:120]}; {fou.get('have')}")
+            result(n == 10 and n_back == 10 and big == 10,
+                   "l2 udp: frames cross both ways, 1,514-byte frames with DF set included, while GRE is dropped on both WireGuard interfaces",
+                   f"{n} of 10 A to B, {n_back} of 10 B to A, {big} of 10 full-size with DF; WireGuard MTU 1280")
+        else:
+            result(n == 0 and big == 0, "l2 udp: the same lane with encap = \"gre\" carries nothing while GRE is dropped",
+                   f"{n} of 10 pings, {big} of 10 full-size; GRE packets dropped: {gre_dropped('wgl0')} at A, {gre_dropped('wgl1', 'endB')} at B")
+        relay_b.terminate()
+        try:
+            relay_b.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            relay_b.kill()
+        gr("uninstall", "--purge")
+    result(str(FOU_LANE) not in sh("ip fou show", check=False).stdout, "l2 udp: uninstall closes the lane's Foo-over-UDP port")
+    for ns in ("hostA", "hostB", "endB"):
+        sh(f"ip netns del {ns}", check=False)
+    for leftover in ("l2u0", "wgl0", "lp0", "l2d0"):
+        sh(f"ip link del {leftover}", check=False)
+
+
+PHASES["mirror-collector-udp"] = phase_mirror_collector_udp
+PHASES["mirror-udp"] = phase_mirror_udp
+PHASES["mirror-arrived-udp"] = phase_mirror_arrived_udp
+PHASES["l2-udp"] = phase_l2_udp
 
 
 if __name__ == "__main__":

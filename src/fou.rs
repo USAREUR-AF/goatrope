@@ -23,8 +23,10 @@ pub fn modules_file(header: &str) -> (String, String) {
 }
 
 /// Load the module now (the boot file loads it from the next boot on); false when it cannot be.
+/// Already loaded is enough: in a container, modprobe fails without the host's /lib/modules even
+/// for a module the host has loaded.
 pub fn load() -> bool {
-    su::run(&["modprobe", "fou"]).code == 0
+    std::path::Path::new("/sys/module/fou").exists() || su::run(&["modprobe", "fou"]).code == 0
 }
 
 /// Whether the port is open for GRE (`ip fou add port <port> ipproto 47`).
