@@ -8,6 +8,7 @@
 pub mod boundary;
 pub mod config;
 pub mod engine;
+pub mod flow;
 pub mod l2;
 pub mod link;
 pub mod nl;

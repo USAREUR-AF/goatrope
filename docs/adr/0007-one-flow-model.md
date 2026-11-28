@@ -231,7 +231,8 @@ not a path, and every tap flow names its port.
 - **The installed state does not depend on the schema.** The state file records flows by
   name, so changing a file from schema 1 to schema 2 with the same paths and the same names
   is not a change to the machine. Names come from the table for schema 1: `send-<name>`,
-  `decode-<name>`, `relay-<protocol>-<listen_port>`, `lane-<name>`, `mirror-<session>`,
+  `decode-<name>`, `relay-<protocol>-<listen_port>` (a rule that listens on the link:
+  `relay-<protocol>-link-<listen_port>`), `lane-<name>`, `mirror-<session>`,
   `record-<port>`, `inline`.
 
 ## What check and status show per flow
