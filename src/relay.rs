@@ -651,8 +651,15 @@ fn serve(cfg: &Config) -> Result<i32, String> {
                 };
                 if let Some(why) = why {
                     let why = format!("detached while running: {why}; kernel_path_bypasses_netfilter is not declared");
+                    // fail closed: a filter that cannot be removed would keep forwarding past netfilter,
+                    // so the relay stops; ExecStopPost removes it and the restart's preflight refuses
+                    if let Some(k) = kpath.take() {
+                        if let Err(e) = k.detach() {
+                            println!("goatrope relay: kernel path must go ({why}) and its filter could not be removed: {e}; stopping");
+                            return Ok(crate::EXIT_ERROR);
+                        }
+                    }
                     println!("goatrope relay: kernel path {why}; every datagram is forwarded in user space");
-                    kpath = None; // dropping it detaches the filter
                     for st in state.iter_mut() {
                         st.to_link += st.kernel_to_link;
                         st.kernel_to_link = 0;
@@ -761,7 +768,11 @@ fn start_kernel_path(r: &Relay, own: IpAddr, state: &mut [RuleState]) -> (Option
     } else {
         "netfilter had no rule for these interfaces at start"
     };
-    match kpath::KernelPath::start(&r.remote_interface, &r.link_interface, &rules, r.kernel_path_bypasses_netfilter) {
+    // the link address and each proxy address belong to the link side: a datagram to one of them on
+    // the WireGuard interface is never the kernel path's, even when that interface holds the address
+    let exclude: Vec<std::net::Ipv4Addr> =
+        std::iter::once(link).chain(r.rules.iter().filter_map(|x| x.link_address.as_deref()?.parse().ok())).collect();
+    match kpath::KernelPath::start(&r.remote_interface, &r.link_interface, &rules, &exclude, r.kernel_path_bypasses_netfilter) {
         Ok(k) => {
             for (slot, &i) in slots.iter().enumerate() {
                 state[i].kslot = Some(slot as u32);

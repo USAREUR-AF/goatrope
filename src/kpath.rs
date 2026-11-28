@@ -551,6 +551,9 @@ pub fn drop_cap_bpf() -> io::Result<()> {
 
 /// The hooks whose rules a kernel-path datagram skips: those that see it arriving on the
 /// WireGuard interface, and those that see it leaving on the link interface.
+/// The longest the netfilter gate waits for `nft`: it runs in the relay's loop, every 2 s.
+pub const NFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const IN_HOOKS: [&str; 3] = ["prerouting", "input", "ingress"];
 const OUT_HOOKS: [&str; 3] = ["output", "postrouting", "egress"];
 
@@ -558,6 +561,10 @@ const OUT_HOOKS: [&str; 3] = ["output", "postrouting", "egress"];
 /// datagrams: Ok(None) none, Ok(Some(why)) one, Err when the ruleset cannot be read. A rule counts
 /// unless it matches an interface name (`iifname`, `oifname`) that is another interface.
 pub fn netfilter_applies(remote_if: &str, link_if: &str) -> Result<Option<String>, String> {
+    netfilter_applies_with("nft", remote_if, link_if)
+}
+
+fn netfilter_applies_with(nft: &str, remote_if: &str, link_if: &str) -> Result<Option<String>, String> {
     let legacy: Vec<String> = ["/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"]
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
@@ -567,7 +574,10 @@ pub fn netfilter_applies(remote_if: &str, link_if: &str) -> Result<Option<String
     if !legacy.is_empty() {
         return Ok(Some(format!("iptables (legacy) tables are loaded: {}", legacy.join(", "))));
     }
-    let p = crate::sysutil::run(&["nft", "-j", "list", "ruleset"]);
+    let p = crate::sysutil::run_timeout(&[nft, "-j", "list", "ruleset"], NFT_TIMEOUT);
+    if p.code == 124 {
+        return Err(format!("nft -j list ruleset did not answer within {} s", NFT_TIMEOUT.as_secs()));
+    }
     if p.code == 127 || (p.code != 0 && p.stderr.contains("No such file")) {
         // nf_tables loaded as a module or built into the kernel: its rules exist and cannot be read
         let present = std::path::Path::new("/sys/module/nf_tables").exists()
@@ -750,16 +760,28 @@ pub struct KernelPath {
     pub rules: usize,
     /// local addresses beyond MAX_LOCALS, which the program does not match
     pub unmatched_locals: usize,
+    /// addresses the program never takes as local even when the WireGuard interface holds them:
+    /// the relay's link address and its proxy addresses, which belong to the link side
+    exclude: Vec<Ipv4Addr>,
+    /// detach() already removed the filter; Drop has nothing left to do
+    detached: bool,
 }
 
 impl KernelPath {
     /// Build, load and attach the program for these rules (map slot = position in `rules`), and
     /// record it in STATE.
-    pub fn start(dev: &str, link_dev: &str, rules: &[KRule], bypasses_netfilter: bool) -> Result<KernelPath, String> {
-        Self::start_with(dev, link_dev, rules, bypasses_netfilter, 0)
+    pub fn start(dev: &str, link_dev: &str, rules: &[KRule], exclude: &[Ipv4Addr], bypasses_netfilter: bool) -> Result<KernelPath, String> {
+        Self::start_with(dev, link_dev, rules, exclude, bypasses_netfilter, 0)
     }
 
-    fn start_with(dev: &str, link_dev: &str, rules: &[KRule], bypasses_netfilter: bool, redirect_flags: i32) -> Result<KernelPath, String> {
+    fn start_with(
+        dev: &str,
+        link_dev: &str,
+        rules: &[KRule],
+        exclude: &[Ipv4Addr],
+        bypasses_netfilter: bool,
+        redirect_flags: i32,
+    ) -> Result<KernelPath, String> {
         if rules.is_empty() {
             return Err("no rule it can carry (it carries IPv4 UDP remote-to-link rules without a proxy address)".into());
         }
@@ -777,6 +799,8 @@ impl KernelPath {
             conf: Vec::new(),
             rules: rules.len(),
             unmatched_locals: 0,
+            exclude: exclude.to_vec(),
+            detached: false,
         };
         k.refresh().map_err(|e| format!("cannot write the map: {e}"))?;
         nl::tc_clsact(dev).map_err(|e| format!("{dev}: clsact: {e}"))?;
@@ -796,8 +820,7 @@ impl KernelPath {
     pub fn refresh(&mut self) -> io::Result<()> {
         let mtu: u32 =
             crate::sysutil::read(&format!("/sys/class/net/{}/mtu", self.link_dev)).and_then(|m| m.trim().parse().ok()).unwrap_or(0);
-        let locals: Vec<Ipv4Addr> =
-            nl::addresses(&self.dev).iter().filter_map(|a| a.split('/').next().and_then(|x| x.parse::<Ipv4Addr>().ok())).collect();
+        let locals = conf_locals(&nl::addresses(&self.dev), &self.exclude);
         self.unmatched_locals = locals.len().saturating_sub(MAX_LOCALS);
         let mut v = vec![0u8; CONF_VALUE as usize];
         v[0..4].copy_from_slice(&mtu.to_ne_bytes());
@@ -822,8 +845,25 @@ impl KernelPath {
     }
 }
 
+impl KernelPath {
+    /// Remove the filter now and say whether it went; the caller decides what a failure means.
+    pub fn detach(mut self) -> Result<usize, String> {
+        self.detached = true;
+        detach_all()
+    }
+}
+
+/// The IPv4 addresses of the WireGuard interface the program takes as local, in order: every one
+/// but those in `exclude`.
+pub fn conf_locals(addrs: &[String], exclude: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    addrs.iter().filter_map(|a| a.split('/').next().and_then(|x| x.parse::<Ipv4Addr>().ok())).filter(|a| !exclude.contains(a)).collect()
+}
+
 impl Drop for KernelPath {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         if let Err(e) = detach_all() {
             eprintln!("goatrope relay: {e}");
         }
@@ -880,6 +920,36 @@ pub fn check_item(r: Option<&Relay>, relay_active: bool, why: Option<&str>) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nft_that_does_not_answer_is_cannot_read_within_the_timeout() {
+        let legacy = ["/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"]
+            .iter()
+            .any(|p| std::fs::read_to_string(p).is_ok_and(|t| !t.trim().is_empty()));
+        if legacy {
+            return; // legacy tables answer first, before nft is asked
+        }
+        let dir = std::env::temp_dir().join(format!("goatrope-nft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nft = dir.join("nft");
+        std::fs::write(&nft, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&nft, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let r = netfilter_applies_with(nft.to_str().unwrap(), "wg0", "eth1");
+        let took = t.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(&r, Err(e) if e.contains("did not answer within 2 s")), "{r:?}");
+        assert!(took < NFT_TIMEOUT + std::time::Duration::from_millis(500), "took {took:?}");
+    }
+
+    #[test]
+    fn the_link_and_proxy_addresses_are_never_local_to_the_program() {
+        let wg: Vec<String> = ["198.18.0.1/16", "192.0.2.50/32", "fd00::1/64", "192.0.2.60/32", "198.18.0.2/16"].map(String::from).to_vec();
+        let ex: Vec<Ipv4Addr> = ["192.0.2.50", "192.0.2.60"].map(|a| a.parse().unwrap()).to_vec();
+        let want: Vec<Ipv4Addr> = ["198.18.0.1", "198.18.0.2"].map(|a| a.parse().unwrap()).to_vec();
+        assert_eq!(conf_locals(&wg, &ex), want);
+        assert_eq!(conf_locals(&wg, &[]).len(), 4);
+    }
 
     #[test]
     fn encodes_like_the_kernel_headers() {
@@ -985,7 +1055,7 @@ mod tests {
         udp[6..8].copy_from_slice(&c.to_be_bytes());
         let packet = [ip, udp].concat();
         for (flags, want_sent, want_failed) in [(0, 3, 0), (1, 0, 3)] {
-            let k = KernelPath::start_with("kpt0", "kpd0", std::slice::from_ref(&rule), true, flags).unwrap();
+            let k = KernelPath::start_with("kpt0", "kpd0", std::slice::from_ref(&rule), &[], true, flags).unwrap();
             for _ in 0..3 {
                 (&f).write_all(&packet).unwrap();
             }

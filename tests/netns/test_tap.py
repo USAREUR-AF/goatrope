@@ -3847,6 +3847,17 @@ def phase_relay_kernel() -> None:
            "relay kernel path: a UDP checksum of 0 stays 0, a set one is rewritten right",
            f"checksum-0 frames {zero} of {n0}; well-formed IP {ipok}, UDP {uok} of {nok}")
 
+    # the link address on wg0 as well: a datagram to it from the tunnel is never the kernel path's
+    sh("ip addr add 192.0.2.50/32 dev wg0")
+    sh(f"ip netns exec remote wg set wga peer {tappub} allowed-ips 10.99.0.1/32,10.99.0.77/32,192.0.2.50/32")
+    k0 = settled()
+    inject("wga", [craft("10.99.0.2", "192.0.2.50", 40000, 7002, b"LNKA" + b"x" * 20)] * 20)
+    k1 = settled()
+    sh("ip addr del 192.0.2.50/32 dev wg0")
+    sh(f"ip netns exec remote wg set wga peer {tappub} allowed-ips 10.99.0.1/32,10.99.0.77/32")
+    result(k1 == k0, "relay kernel path: the link address held on wg0 too is not taken as the relay's tunnel address",
+           f"kernel forwarded {k1 - k0} of 20")
+
     # denied: another authenticated peer, a port with no rule, and the relay's address from outside the tunnel
     denied0 = rule_row(relay_health(), 7000).get("denied", 0)
     other = send(7000, 20, src="10.99.0.3", dev="wgo")
