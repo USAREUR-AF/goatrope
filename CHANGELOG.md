@@ -12,6 +12,11 @@
   on exit, by the unit's `ExecStopPost` (`goatrope relay-kernel-off`, no declaration needed) and
   by `uninstall`; `check` compares what is attached with the declaration. `CAP_BPF` is dropped
   once attached. Namespace phase `relay-kernel`.
+- flow model, step 2 (ADR 0007): each relay rule, layer-2 lane and `[[send]]` writes a health record
+  every 2 s with goat's link-health fields (state, messages in, converted, failed, sent per
+  destination, last message, last error, summary); `goatrope flows [--json]` lists the flows and
+  prints the declared-link manifest; `check` has a `flow:<name>:health` item per flow and `status`
+  a block per flow. A refused relay start writes the refusal into each record.
 - flow model, step 1 (ADR 0007): `src/flow.rs` holds the one `Flow` type (source, destinations,
   filter, transform, carriage, replies, limits, acceptances) with named transports and the link
   side, and translates every schema 1 table into flows with unique names. The roles still run

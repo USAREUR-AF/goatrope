@@ -41,6 +41,12 @@ pub const DEAD_PEER_S: libc::c_int = KEEPIDLE_S + KEEPINTVL_S * KEEPCNT;
 /// A rule's counters, written to relay.health by the relay's main loop.
 #[derive(Default)]
 pub struct Counters {
+    /// connections made to the far side
+    pub connected: AtomicU64,
+    /// connections accepted from each client, in the order of the rule's clients
+    pub seen: Vec<AtomicU64>,
+    /// the latest send error, for the flow's health record
+    pub last_error: std::sync::Mutex<Option<String>>,
     /// connections open now
     pub open: AtomicU64,
     pub accepted: AtomicU64,
@@ -55,6 +61,18 @@ pub struct Counters {
 }
 
 impl Counters {
+    fn new(clients: usize) -> Counters {
+        Counters { seen: (0..clients).map(|_| AtomicU64::new(0)).collect(), ..Default::default() }
+    }
+
+    /// A connection to the far side not made: counted, and its reason kept.
+    fn fail(&self, why: String) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut e) = self.last_error.lock() {
+            *e = Some(why);
+        }
+    }
+
     /// The counters as the fields of a relay.health row.
     pub fn json(&self) -> String {
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -184,7 +202,7 @@ pub fn start(
     let (listen_dev, listen_addr) = if l2r { (&r.link_interface, link_addr) } else { (&r.remote_interface, any_of(clients[0])) };
     let (out_dev, out_addr) = if l2r { (r.remote_interface.clone(), any_of(dest.ip())) } else { (r.link_interface.clone(), link_addr) };
     let l = listener(listen_dev, listen_addr, rule.listen_port, l2r && held.is_some()).map_err(|e| crate::sys::strerror(&e))?;
-    let c = Arc::new(Counters::default());
+    let c = Arc::new(Counters::new(clients.len()));
     let counters = c.clone();
     let max = rule.max_connections as u64;
     let port = rule.listen_port;
@@ -205,12 +223,13 @@ pub fn start(
                     continue;
                 }
             };
-            if !clients.contains(&peer.ip()) {
+            let Some(who) = clients.iter().position(|a| *a == peer.ip()) else {
                 c.denied.fetch_add(1, Ordering::Relaxed);
                 log(format!("denied: tcp {peer} -> port {port} (allowed: {allowed})"));
                 drop(conn);
                 continue;
-            }
+            };
+            c.seen[who].fetch_add(1, Ordering::Relaxed);
             if c.open.load(Ordering::Relaxed) >= max {
                 c.over_limit.fetch_add(1, Ordering::Relaxed);
                 log(format!("over the limit: tcp {peer} -> port {port} ({max} connections open)"));
@@ -234,26 +253,27 @@ pub fn start(
 fn session(conn: TcpStream, out_dev: &str, out_addr: IpAddr, dest: SocketAddr, l2r: bool, c: &Arc<Counters>, held: Option<Hold>) {
     // remote-to-link connects from the proxy address: not while the relay does not hold it
     if !l2r && held.as_ref().is_some_and(|h| !h.held()) {
-        c.send_errors.fetch_add(1, Ordering::Relaxed);
+        c.fail(format!("the proxy address {out_addr} is not held"));
         return;
     }
-    if tune(&conn).is_err() {
-        c.send_errors.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = tune(&conn) {
+        c.fail(format!("socket options: {}", crate::sys::strerror(&e)));
         return;
     }
     let out = match connect(out_dev, out_addr, dest) {
         Ok(s) => s,
-        Err(_) => {
-            c.send_errors.fetch_add(1, Ordering::Relaxed);
+        Err(e) => {
+            c.fail(format!("connect to {dest}: {}", crate::sys::strerror(&e)));
             return; // conn is dropped: the client sees the connection closed
         }
     };
-    if tune(&out).is_err() {
-        c.send_errors.fetch_add(1, Ordering::Relaxed);
+    c.connected.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = tune(&out) {
+        c.fail(format!("socket options: {}", crate::sys::strerror(&e)));
         return;
     }
     let (Ok(conn2), Ok(out2)) = (conn.try_clone(), out.try_clone()) else {
-        c.send_errors.fetch_add(1, Ordering::Relaxed);
+        c.fail("cannot duplicate the connection's socket".into());
         return;
     };
     // the link-side stream, so the relay can close it before it gives the proxy address up
@@ -261,7 +281,7 @@ fn session(conn: TcpStream, out_dev: &str, out_addr: IpAddr, dest: SocketAddr, l
         Some(h) => match h.register(if l2r { &conn } else { &out }) {
             Some(id) => Some((h, id)),
             None => {
-                c.send_errors.fetch_add(1, Ordering::Relaxed);
+                c.fail("the proxy address is not held".into());
                 return;
             }
         },

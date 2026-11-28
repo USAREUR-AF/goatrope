@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::boundary;
 use crate::config::{Config, Relay, RelayRule};
+use crate::flow_health;
 use crate::kpath;
 use crate::nl;
 use crate::proxy::{self, Hold, Proxies};
@@ -284,6 +285,23 @@ struct RuleState<'a> {
     kernel_seen: u64,
     /// datagrams the kernel path matched and could not redirect
     kernel_failed: u64,
+    /// datagrams taken from an accepted sender on the listening socket
+    received: u64,
+    /// what each client sent, for the flow's distinct senders
+    seen: Vec<u64>,
+    /// the latest send error, for the flow's health record
+    last_error: Option<String>,
+}
+
+impl RuleState<'_> {
+    /// A datagram toward the link from a proxy address the relay does not hold: a send error.
+    fn blocked(&mut self) {
+        self.send_errors += 1;
+        if !self.last_error.as_deref().is_some_and(|e| e.starts_with("the proxy address")) {
+            let a = self.rule.link_address.as_deref().unwrap_or("?");
+            self.last_error = Some(format!("the proxy address {a} is not held"));
+        }
+    }
 }
 
 /// The time as Python's json module writes a float: the shortest form that reads back the
@@ -429,6 +447,117 @@ fn write_health(body: &str) {
     }
 }
 
+/// The relay's flows, its rules and lanes, and their health records (docs/adr/0007-one-flow-model.md).
+struct FlowRecords {
+    flows: Vec<crate::flow::Flow>,
+    trackers: Vec<flow_health::Tracker>,
+    host: String,
+    declaration: String,
+}
+
+impl FlowRecords {
+    fn new(cfg: &Config) -> FlowRecords {
+        let flows: Vec<crate::flow::Flow> = crate::flow::from_config(cfg).flows.into_iter().filter(|f| f.role() == "relay").collect();
+        let names: Vec<String> = flows.iter().map(|f| f.name.clone()).collect();
+        flow_health::prune(&["relay-", "lane-"], &names); // a rule or lane the declaration no longer has
+        let trackers = vec![flow_health::Tracker::default(); flows.len()];
+        FlowRecords { flows, trackers, host: crate::flow::host(), declaration: cfg.path.clone() }
+    }
+
+    /// Write every record; `of` gives each flow's readiness, counts and latest error.
+    fn write(&mut self, of: impl Fn(&crate::flow::Flow) -> (flow_health::Readiness, flow_health::Counts, Option<String>)) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        for (f, t) in self.flows.iter().zip(self.trackers.iter_mut()) {
+            let (ready, c, err) = of(f);
+            t.update(now, &c, err.as_deref());
+            let v = flow_health::record(f, &self.host, &self.declaration, now, ready, &c, t);
+            if let Some(p) = f.health_path() {
+                if let Err(e) = flow_health::write(&p, &v) {
+                    println!("flow health: {}", sys::oserror(&e, &p));
+                }
+            }
+        }
+    }
+
+    /// Every record with one readiness and no counts: while the relay waits, or after a refusal.
+    fn write_all(&mut self, ready: flow_health::Readiness, err: Option<String>) {
+        let failed = u64::from(err.is_some());
+        self.write(|f| (ready, flow_health::Counts { failed, sent: vec![0; f.to.len()], ..Default::default() }, err.clone()));
+    }
+
+    /// From the relay's running state: each UDP rule, each TCP rule and each lane.
+    fn write_running(&mut self, r: &Relay, state: &[RuleState], tcp: &[(&RelayRule, Arc<relay_tcp::Counters>)]) {
+        use flow_health::{Counts, Readiness};
+        use std::sync::atomic::Ordering::Relaxed;
+        let udp: std::collections::HashMap<String, &RuleState> = state.iter().map(|s| (crate::flow::rule_name(s.rule), s)).collect();
+        let tcp: std::collections::HashMap<String, &Arc<relay_tcp::Counters>> =
+            tcp.iter().map(|(rule, c)| (crate::flow::rule_name(rule), c)).collect();
+        self.write(|f| {
+            if let Some(st) = udp.get(&f.name) {
+                let (fwd, back) = if st.rule.link_initiated() { (st.to_remote, st.to_link) } else { (st.to_link, st.to_remote) };
+                let ready = if st.held.as_ref().is_some_and(|h| !h.held()) { Readiness::HeldOff } else { Readiness::Ready };
+                // what the kernel path forwarded never reached the sockets: from the rule's one remote, to the link
+                let mut seen = st.seen.clone();
+                if let Some(first) = seen.first_mut() {
+                    *first += st.kernel_to_link + st.kernel_failed;
+                }
+                let c = Counts {
+                    messages_in: st.received + st.kernel_to_link + st.kernel_failed,
+                    failed: st.send_errors + st.kernel_failed,
+                    sent: vec![fwd + st.kernel_to_link],
+                    replies: f.replies.then_some(back),
+                    denied: Some(st.denied),
+                    identities: Some(seen),
+                    extra: if st.kslot.is_some() || st.kernel_to_link > 0 {
+                        vec![
+                            ("kernel_to_link".into(), serde_json::json!(st.kernel_to_link)),
+                            ("kernel_failed".into(), serde_json::json!(st.kernel_failed)),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                return (ready, c, st.last_error.clone());
+            }
+            if let Some(k) = tcp.get(&f.name) {
+                let n = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
+                let c = Counts {
+                    messages_in: n(&k.accepted),
+                    failed: n(&k.send_errors),
+                    sent: vec![n(&k.connected)],
+                    denied: Some(n(&k.denied)),
+                    identities: Some(k.seen.iter().map(n).collect()),
+                    extra: vec![
+                        ("connections".into(), serde_json::json!(n(&k.open))),
+                        ("over_limit".into(), serde_json::json!(n(&k.over_limit))),
+                        ("broken".into(), serde_json::json!(n(&k.broken))),
+                        ("bytes_to_link".into(), serde_json::json!(n(&k.bytes_to_link))),
+                        ("bytes_to_remote".into(), serde_json::json!(n(&k.bytes_to_remote))),
+                    ],
+                    ..Default::default()
+                };
+                return (Readiness::Ready, c, k.last_error.lock().ok().and_then(|e| e.clone()));
+            }
+            if let Some(l) = r.l2.iter().find(|l| format!("lane-{}", l.name) == f.name) {
+                let lc = crate::l2::counts(l);
+                let c = Counts {
+                    messages_in: lc.from_port,
+                    failed: lc.send_failed,
+                    sent: vec![lc.sent],
+                    replies: Some(lc.from_tunnel),
+                    dropped: Some(lc.dropped),
+                    identities: Some(lc.per_mac),
+                    ..Default::default()
+                };
+                let ready = if lc.up { Readiness::Ready } else { Readiness::HeldOff };
+                return (ready, c, None);
+            }
+            (Readiness::Waiting, Counts { sent: vec![0; f.to.len()], ..Default::default() }, None)
+        });
+    }
+}
+
 /// The interfaces the relay needs before it can start: the link interface, the remote interface
 /// unless the relay makes it itself (transport "boundary"), and each lane's port.
 fn needed(r: &Relay) -> Vec<&String> {
@@ -443,7 +572,7 @@ fn needed(r: &Relay) -> Vec<&String> {
 /// Wait until every needed interface exists, and each lane's address and peer are on the mesh
 /// interface, writing relay.health (what it waits for) every 2 s.
 /// Some(exit code) when a stop signal comes first.
-fn wait_interfaces(r: &Relay) -> Option<i32> {
+fn wait_interfaces(r: &Relay, records: &mut FlowRecords) -> Option<i32> {
     let mut said: Vec<String> = Vec::new();
     let mut last: Option<Instant> = None;
     loop {
@@ -465,6 +594,7 @@ fn wait_interfaces(r: &Relay) -> Option<i32> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
             let w: Vec<String> = missing.iter().map(|m| serde_json::Value::String(m.clone()).to_string()).collect();
             write_health(&format!("{{\"time\": {}, \"waiting\": [{}], \"rules\": [], \"proxies\": []}}", json_float(now), w.join(", ")));
+            records.write_all(flow_health::Readiness::Waiting, None);
             last = Some(Instant::now());
         }
         if sys::stop_requested() {
@@ -487,14 +617,16 @@ pub fn run(cfg: &Config) -> i32 {
         eprintln!("goatrope relay: refused: {e}");
         return crate::EXIT_REFUSED;
     }
-    if let Some(code) = wait_interfaces(cfg.relay.as_ref().unwrap()) {
+    let mut records = FlowRecords::new(cfg);
+    if let Some(code) = wait_interfaces(cfg.relay.as_ref().unwrap(), &mut records) {
         return code;
     }
     if let Err(e) = preflight(cfg) {
         eprintln!("goatrope relay: refused: {}", e.0);
+        records.write_all(flow_health::Readiness::Refused, Some(format!("refused: {}", e.0)));
         return crate::EXIT_REFUSED;
     }
-    match serve(cfg) {
+    match serve(cfg, &mut records) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("goatrope relay: {e}");
@@ -503,7 +635,7 @@ pub fn run(cfg: &Config) -> i32 {
     }
 }
 
-fn serve(cfg: &Config) -> Result<i32, String> {
+fn serve(cfg: &Config, records: &mut FlowRecords) -> Result<i32, String> {
     REASM_AT_START.get_or_init(reassembly);
     let r = cfg.relay.as_ref().unwrap();
     let link_ip = r.link_address.split('/').next().unwrap_or_default();
@@ -587,6 +719,9 @@ fn serve(cfg: &Config) -> Result<i32, String> {
             kernel_to_link: 0,
             kernel_seen: 0,
             kernel_failed: 0,
+            received: 0,
+            seen: vec![0; n],
+            last_error: None,
         });
         println!("goatrope relay: {shown}");
     }
@@ -604,6 +739,7 @@ fn serve(cfg: &Config) -> Result<i32, String> {
         .flat_map(|(i, s)| std::iter::once((i, None)).chain((0..s.outs.len()).map(move |k| (i, Some(k)))))
         .collect();
     health(r, &state, &tcp, &proxies, &bound_to, &kernel)?; // at once, so a service manager sees it running
+    records.write_running(r, &state, &tcp);
     let mut last = Instant::now();
     let mut path = Batched::new();
     let mut denied_log = DeniedLog(None);
@@ -662,6 +798,11 @@ fn serve(cfg: &Config) -> Result<i32, String> {
                     println!("goatrope relay: kernel path {why}; every datagram is forwarded in user space");
                     for st in state.iter_mut() {
                         st.to_link += st.kernel_to_link;
+                        // the flow's record keeps counting them as received from the rule's remote
+                        st.received += st.kernel_to_link;
+                        if let Some(first) = st.seen.first_mut() {
+                            *first += st.kernel_to_link;
+                        }
                         st.kernel_to_link = 0;
                         st.kslot = None;
                     }
@@ -681,6 +822,7 @@ fn serve(cfg: &Config) -> Result<i32, String> {
                 }
             }
             health(r, &state, &tcp, &proxies, &bound_to, &kernel)?;
+            records.write_running(r, &state, &tcp);
             last = Instant::now();
             let fwd = forwarding(r);
             if !fwd.is_empty() {
@@ -889,7 +1031,8 @@ impl Batched {
     }
 
     /// Send the datagrams in self.keep to the addresses in self.to; returns (sent, failed).
-    fn send(&mut self, sock: &UdpSocket) -> (u64, u64) {
+    /// Send the kept datagrams: (sent, failed, the last failure's errno).
+    fn send(&mut self, sock: &UdpSocket) -> (u64, u64, Option<i32>) {
         let base = self.bufs.as_mut_ptr();
         let mut iov: Vec<libc::iovec> = self
             .keep
@@ -909,7 +1052,7 @@ impl Batched {
             m.msg_hdr.msg_iov = &mut iov[j];
             m.msg_hdr.msg_iovlen = 1;
         }
-        let (mut sent, mut failed, mut at) = (0u64, 0u64, 0usize);
+        let (mut sent, mut failed, mut at, mut errno) = (0u64, 0u64, 0usize, None);
         while at < msgs.len() {
             // SAFETY: msgs[at..] and what it points to outlive the call.
             let k = unsafe {
@@ -921,10 +1064,11 @@ impl Batched {
             } else {
                 // the datagram at `at` cannot be sent (no route, no peer, a full buffer): dropped and counted
                 failed += 1;
+                errno = io::Error::last_os_error().raw_os_error();
                 at += 1;
             }
         }
-        (sent, failed)
+        (sent, failed, errno)
     }
 }
 
@@ -998,14 +1142,16 @@ impl Datapath for Batched {
                             continue;
                         };
                         st.peers[c] = Some(src);
+                        st.received += 1;
+                        st.seen[c] += 1;
                         match st.dest {
-                            Some(_) if !l2r && link_blocked => st.send_errors += 1,
+                            Some(_) if !l2r && link_blocked => st.blocked(),
                             Some(to) => via.push((i, Some(c), to)),
                             None => st.send_errors += 1,
                         }
                     }
                     Some(k) => match st.peers[k].filter(|_| st.replies && Some(src) == st.dest) {
-                        Some(_) if l2r && link_blocked => st.send_errors += 1,
+                        Some(_) if l2r && link_blocked => st.blocked(),
                         Some(peer) => via.push((i, None, peer)),
                         None => st.denied += 1,
                     },
@@ -1022,7 +1168,7 @@ impl Datapath for Batched {
                     to_sockaddr(to, &mut self.to[j]);
                     self.keep.push(i);
                 }
-                let (sent, failed) = self.send(match sk {
+                let (sent, failed, errno) = self.send(match sk {
                     Some(c) => &st.outs[c],
                     None => &st.listen,
                 });
@@ -1034,6 +1180,9 @@ impl Datapath for Batched {
                     st.to_remote += sent;
                 }
                 st.send_errors += failed;
+                if let Some(e) = errno {
+                    st.last_error = Some(format!("sendmmsg: {}", sys::strerror(&io::Error::from_raw_os_error(e))));
+                }
             }
             if n < BATCH {
                 return;

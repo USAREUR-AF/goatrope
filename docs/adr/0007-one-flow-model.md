@@ -269,6 +269,15 @@ path) take their counts from their tc counters, read by the relay or `goatrope-p
 fields are ADR 1260's, so goat's publisher can put the record on the fabric unchanged. goatrope
 still opens no Zenoh session (ADR 0001).
 
+- The relay writes the records of its rules and lanes.
+- Decode-and-send runs as a dynamic user that can write only its own state directory. It writes
+  `/var/lib/goatrope/send/<name>.flow`, and install makes `flows/send-<name>.health` a link to it.
+- The inline bridge and a remote mirror (the kernel's), a recording (tcpdump's) and a decoder
+  (first-bite's) have no goatrope program carrying them, and no record. `flows --json` gives
+  them `"health": null`; `check` reads them through their units and interfaces.
+- The record's schema is `goatrope.flow-health/v1`. The last message is known to within the 2 s
+  between writes. A reader treats a record older than 10 s as the flow stopped.
+
 | ADR 1260 field | goatrope's value |
 |---|---|
 | link id | `goatrope/<host>/<flow name>` |

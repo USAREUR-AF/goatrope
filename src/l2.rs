@@ -625,6 +625,46 @@ fn handshake_age(r: &Relay, l: &L2) -> Result<i64, String> {
     nl::handshake_age(&r.remote_interface, peer, now)
 }
 
+/// A lane's counters for its flow's health record (docs/adr/0007-one-flow-model.md), from the
+/// packet counts of its tc filters and its GRETAP interface.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Counts {
+    /// frames from the port that the port's filters passed
+    pub from_port: u64,
+    /// frames from the tunnel that the tunnel's filters passed
+    pub from_tunnel: u64,
+    /// frames either side's filters dropped
+    pub dropped: u64,
+    /// frames the GRETAP interface sent into the tunnel
+    pub sent: u64,
+    /// frames the GRETAP interface could not send
+    pub send_failed: u64,
+    /// frames from the tunnel passed per declared MAC, in the declared order
+    pub per_mac: Vec<u64>,
+    /// the GRETAP interface is up: the peer handshook recently
+    pub up: bool,
+}
+
+pub fn counts(l: &L2) -> Counts {
+    let gt = gretap(l);
+    let port = read_filters(&l.port).unwrap_or_default();
+    let tunnel = read_filters(&gt).unwrap_or_default();
+    let passed = |f: &[(Filter, u64)]| f.iter().filter(|(x, _)| x.ethertype.is_some()).map(|(_, n)| n).sum::<u64>();
+    let dropped = |f: &[(Filter, u64)]| f.iter().filter(|(x, _)| x.ethertype.is_none()).map(|(_, n)| n).sum::<u64>();
+    let stat = |k: &str| {
+        su::read(&format!("{}/{gt}/statistics/{k}", crate::link::SYS_NET)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+    };
+    Counts {
+        from_port: passed(&port),
+        from_tunnel: passed(&tunnel),
+        dropped: dropped(&port) + dropped(&tunnel),
+        sent: stat("tx_packets"),
+        send_failed: stat("tx_errors") + stat("tx_dropped"),
+        per_mac: l.macs.iter().map(|m| tunnel.iter().filter(|(x, _)| x.mac.as_deref() == Some(m.as_str())).map(|(_, n)| n).sum()).collect(),
+        up: nl::is_up(&gt).unwrap_or(false),
+    }
+}
+
 /// The lane interfaces that exist, for the relay's IP forwarding check.
 pub fn interfaces(r: &Relay) -> Vec<String> {
     r.l2.iter().flat_map(|l| [l.port.clone(), bridge(l), gretap(l)]).filter(|i| su::exists(i)).collect()

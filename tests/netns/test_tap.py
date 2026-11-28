@@ -146,6 +146,8 @@ def snapshot() -> dict:
         for dp, dn, fn in os.walk(root):
             if dp.startswith(("/var/lib/systemd", "/var/lib/dpkg", "/var/lib/apt", "/etc/ld.so.cache")):
                 continue
+            # per-flow health records: the running programs' state, rewritten every 2 s; phase "flows" tests them
+            dn[:] = [d for d in dn if os.path.join(dp, d) != "/var/lib/goatrope/flows"]
             if REAL_WATCHDOG and dp == "/var/lib":  # in the VM, its other services write here while the tests run
                 dn[:] = [d for d in dn if d == "private" or d.startswith("goatrope")]
             for d in dn:
@@ -875,6 +877,23 @@ import os; os._exit(0)
     mode = oct(os.stat("/var/lib/goatrope/send/plain.jsonl").st_mode & 0o777)
     result(mode == "0o640", "send: file destinations are not world-readable", mode)
     check_exit(0, "send: check after install (heartbeats)")
+    # docs/adr/0007-one-flow-model.md: each [[send]] writes its flow's health record
+    time.sleep(2.5)
+    recs = {}
+    for n in ("plain", "wider"):
+        try:
+            recs[n] = json.load(open(f"/var/lib/goatrope/flows/send-{n}.health"))
+        except (OSError, ValueError):
+            recs[n] = {}
+    link = os.readlink("/var/lib/goatrope/flows/send-plain.health") if os.path.islink("/var/lib/goatrope/flows/send-plain.health") else ""
+    pl, wd = recs["plain"], recs["wider"]
+    result(link == "/var/lib/goatrope/send/plain.flow" and pl.get("schema") == "goatrope.flow-health/v1"
+           and pl.get("link_id", "").endswith("/send-plain") and pl.get("owner", {}).get("role") == "send",
+           "send: flows/send-<name>.health links to the record the send process writes", f"link {link}, {pl.get('link_id')}")
+    result(pl.get("messages_in") == 101 and sorted(pl.get("sent", {}).values()) == [101] * 4 and pl.get("failed") == 0
+           and pl.get("state") == "flowing" and pl.get("last_message") is not None and wd.get("messages_in") == 151,
+           "send: the record counts messages in, sent per destination, failed; state flowing",
+           f"plain in {pl.get('messages_in')}, sent {pl.get('sent')}, failed {pl.get('failed')}, {pl.get('state')}; wider in {wd.get('messages_in')}")
 
     # #40: the process that parses link traffic is not root and holds only CAP_NET_RAW
     pid = sh("systemctl show -p MainPID --value goatrope-send@plain.service").stdout.strip()
@@ -1219,6 +1238,139 @@ print(n)
 
 
 PHASES["boundary"] = phase_boundary
+
+
+RELAY_FLOWS = """schema = 1
+[relay]
+remote_interface = "wg0"
+link_interface = "r0"
+link_address = "192.0.2.50/24"
+allow = [
+  { direction = "both", protocol = "udp", remote = "10.99.0.2", listen_port = 7000, target = "192.0.2.2", target_port = 7000 },
+  { direction = "remote-to-link", protocol = "udp", remote = "10.99.0.2", listen_port = 7002, target = "192.0.2.2", target_port = 7002 },
+  { direction = "remote-to-link", protocol = "tcp", remote = "10.99.0.2", listen_port = 7100, target = "192.0.2.2", target_port = 7100 },
+  { direction = "link-to-remote", protocol = "udp", remote = "10.99.0.2", listen_port = 8000, remote_port = 8000, sources = ["192.0.2.2", "192.0.2.3"] },
+]
+"""
+
+
+def flow_record(name: str) -> dict:
+    try:
+        return json.load(open(f"/var/lib/goatrope/flows/{name}.health"))
+    except (OSError, ValueError):
+        return {}
+
+
+def phase_flows() -> None:
+    """ADR 0007 step 2: the declaration's flows, each relay flow's health record, check and status per flow."""
+    for leftover in ("wg0", "u0", "r0", "grb0"):
+        sh(f"ip link del {leftover}", check=False)
+    topo_relay()
+    sh("sysctl -qw net.ipv6.conf.r0.disable_ipv6=1 net.ipv4.conf.r0.forwarding=0 net.ipv4.conf.wg0.forwarding=0 "
+       "net.ipv6.conf.all.forwarding=0")
+    shutil.rmtree("/var/lib/goatrope/flows", ignore_errors=True)
+    write_cfg(RELAY_FLOWS)
+    names = ["relay-udp-7000", "relay-udp-7002", "relay-tcp-7100", "relay-udp-link-8000"]
+    p = gr("flows", "--json", "--config", CFG)
+    m = json.loads(p.stdout) if p.returncode == 0 else {}
+    rows = m.get("flows", [])
+    host = open("/proc/sys/kernel/hostname").read().strip()
+    result([r["name"] for r in rows] == names and all(r["link_id"] == f"goatrope/{host}/{r['name']}" for r in rows)
+           and all(r["health"] == f"/var/lib/goatrope/flows/{r['name']}.health" and r["owner"]["role"] == "relay" for r in rows)
+           and m.get("transports", [{}])[0].get("name") == "mesh",
+           "flows: flows --json lists every rule as a flow with its link id, owner and health record path",
+           f"exit {p.returncode}: {[r.get('name') for r in rows]}")
+    p = gr("flows", "--config", CFG)
+    result(p.returncode == 0 and "relay-udp-link-8000" in p.stdout and "from link 192.0.2.2, 192.0.2.3 to 192.0.2.50:8000" in p.stdout,
+           "flows: flows describes each flow in words", p.stdout.strip().splitlines()[-1][:160] if p.stdout.strip() else p.stderr[-120:])
+
+    # a running relay writes one record per flow
+    srvf, clif, uclif = f"{WORK}/net-server.py", f"{WORK}/net-client.py", f"{WORK}/udp-client.py"
+    for path, text in ((srvf, NET_SERVER), (clif, NET_CLIENT), (uclif, UDP_CLIENT)):
+        with open(path, "w") as f:
+            f.write(text)
+    srv = [subprocess.Popen(["ip", "netns", "exec", ns, sys.executable, srvf, k, addr, str(port), f"{WORK}/flows-{k}-{port}.log"])
+           for ns, k, addr, port in (("linkhost", "tcp", "192.0.2.2", 7100), ("linkhost", "udp", "192.0.2.2", 7000),
+                                     ("remote", "udp", "10.99.0.2", 8000))]
+    sh("ip -n linkhost addr add 192.0.2.3/24 dev l0", check=False)
+    relay = subprocess.Popen(GR + ["relay", "--config", CFG], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2.5)
+    idle = flow_record("relay-udp-7002")
+    py = sys.executable
+    rep = sh(f"ip netns exec remote {py} {uclif} wga 10.99.0.2 10.99.0.1 7000 20 fl", check=False).stdout.strip()
+    sh(f"ip netns exec remote {py} {uclif} wgo 10.99.0.3 10.99.0.1 7000 5 other", check=False)
+    tc = sh(f"ip netns exec remote {py} {clif} echo wga 10.99.0.2 10.99.0.1 7100 3 100", check=False).stdout.strip()
+    up = sh(f"ip netns exec linkhost {py} {uclif} l0 192.0.2.2 192.0.2.50 8000 7 up", check=False).stdout.strip()
+    time.sleep(4.5)
+    u, t, l = flow_record("relay-udp-7000"), flow_record("relay-udp-link-8000"), flow_record("relay-tcp-7100")
+    result(idle.get("state") == "idle" and idle.get("messages_in") == 0 and idle.get("last_message") is None,
+           "flows: a rule that has carried nothing is idle, with no last message", f"{idle.get('state')}, in {idle.get('messages_in')}")
+    result(rep == "20" and u.get("messages_in") == 20 and list(u.get("sent", {}).values()) == [20] and u.get("failed") == 0
+           and u.get("goatrope", {}).get("replies") == 20 and u.get("goatrope", {}).get("denied") == 5
+           and u.get("state") == "flowing" and u.get("summary", {}).get("identities") == 1 and u.get("last_message") is not None,
+           "flows: a UDP rule's record: 20 in, 20 sent, 20 replies, 5 denied (another peer), 1 sender, flowing",
+           f"{rep} replies; {u.get('messages_in')} in, sent {u.get('sent')}, {u.get('goatrope')}, {u.get('state')}, "
+           f"identities {u.get('summary', {}).get('identities')}")
+    result(up == "7" and t.get("messages_in") == 7 and list(t.get("sent", {}).values()) == [7]
+           and t.get("summary", {}).get("identities") == 1,
+           "flows: a link-to-remote rule's record: 7 in, 7 sent, 1 of its 2 declared senders seen",
+           f"{up} replies; in {t.get('messages_in')}, sent {t.get('sent')}, identities {t.get('summary', {}).get('identities')}")
+    ok = json.loads(tc).get("ok") if tc.startswith("{") else None
+    result(ok == 3 and l.get("messages_in") == 3 and list(l.get("sent", {}).values()) == [3]
+           and l.get("goatrope", {}).get("bytes_to_link") == 300,
+           "flows: a TCP rule's record counts connections: 3 accepted, 3 made, 300 bytes to the link",
+           f"{tc}; in {l.get('messages_in')}, sent {l.get('sent')}, {l.get('goatrope')}")
+    keys = {"schema", "link_id", "flow", "time", "state", "messages_in", "failed", "sent", "last_message", "last_error", "summary", "owner"}
+    result(all(keys <= set(flow_record(n)) for n in names) and abs(time.time() - u.get("time", 0)) < 3,
+           "flows: every record has the link-health fields (state, in, failed, sent, last message, last error, summary, owner)",
+           f"{[sorted(keys - set(flow_record(n))) for n in names]}")
+    c = gr("check", "--json", "--config", CFG)
+    items = {i["id"]: i for i in json.loads(c.stdout).get("items", [])} if c.stdout.strip().startswith("{") else {}
+    fl = [items.get(f"flow:{n}:health", {}) for n in names]
+    result(all(i.get("ok") is True and i.get("flow") == n for i, n in zip(fl, names)),
+           "flows: check has one item per flow, named by its flow, true while the record is fresh", f"{[i.get('have') for i in fl]}")
+    st = gr("status", "--config", CFG).stdout
+    lines_ = [ln for ln in st.splitlines() if ln.strip().startswith("flow ")]
+    result(len(lines_) == 4 and any("relay-udp-7000" in ln and "flowing" in ln for ln in lines_)
+           and "in 20, sent 20 to link 192.0.2.2:7000, failed 0" in st,
+           "flows: status shows a block per flow: state, from and to in words, counts", " | ".join(lines_)[:300])
+    relay.terminate()
+    relay.communicate(timeout=10)
+
+    # stopped: no record written for longer than 10 s
+    time.sleep(11)
+    c = gr("check", "--json", "--config", CFG)
+    items = {i["id"]: i for i in json.loads(c.stdout).get("items", [])} if c.stdout.strip().startswith("{") else {}
+    i = items.get("flow:relay-udp-7000:health", {})
+    st = gr("status", "--config", CFG).stdout
+    result(c.returncode == 3 and i.get("ok") is False and "stopped" in str(i.get("have")) and "relay-udp-7000" in st
+           and any("relay-udp-7000" in ln and "stopped" in ln for ln in st.splitlines()),
+           "flows: a record older than 10 s is a stopped flow: check exits 3, status says stopped", f"exit {c.returncode}: {i.get('have')}")
+
+    # refused: the relay writes the refusal into every flow's record
+    write_cfg(RELAY_FLOWS.replace('remote_interface = "wg0"', 'remote_interface = "u0"'))
+    p = gr("relay", "--config", CFG)
+    r = flow_record("relay-udp-7000")
+    result(p.returncode == 2 and r.get("state") == "refused" and "not a WireGuard interface" in str(r.get("last_error", {}).get("text")),
+           "flows: a refused start: each record is refused, with the refusal as its last error", f"exit {p.returncode}: {r.get('last_error')}")
+
+    # a rule no longer declared: its record is removed when the relay starts
+    write_cfg(RELAY_FLOWS.replace(
+        '  { direction = "remote-to-link", protocol = "udp", remote = "10.99.0.2", listen_port = 7002, target = "192.0.2.2", target_port = 7002 },\n', ""))
+    relay = subprocess.Popen(GR + ["relay", "--config", CFG], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2.5)
+    left = sorted(f for f in os.listdir("/var/lib/goatrope/flows") if f.endswith(".health"))
+    relay.terminate()
+    relay.communicate(timeout=10)
+    result(left == sorted(f"{n}.health" for n in names if n != "relay-udp-7002"),
+           "flows: the record of a rule the declaration no longer has is removed at start", f"{left}")
+    for x in srv:
+        x.kill()
+    p = gr("uninstall", "--purge")
+    result(not os.path.exists("/var/lib/goatrope/flows"), "flows: uninstall --purge removes the records", p.stdout.strip()[-160:])
+
+
+PHASES["flows"] = phase_flows
 
 
 def unit_props(unit: str = "goatrope-relay.service") -> dict:
