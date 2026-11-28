@@ -504,8 +504,8 @@ def phase_service() -> None:
 # ---------------------------------------------------------------- remote mirror to a collector over wt0
 
 SESSION = 7
-# encap for the mirror, the collector and the lane: unset (a tree before the encap key), "gre" or "udp"
-ENCAP = os.environ.get("GOATROPE_MESH_ENCAP", "")
+# encap for the mirror, the collector and the lane (ADR 0004, Amendment: encapsulation): "gre" or "udp"
+ENCAP = os.environ.get("GOATROPE_MESH_ENCAP", "gre")
 
 
 def encap_lines(port: int) -> str:
