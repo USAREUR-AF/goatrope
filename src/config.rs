@@ -72,7 +72,7 @@ pub struct Erspan {
     pub version: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Match {
     pub protocol: String,
     pub src: Option<String>,
@@ -103,7 +103,7 @@ impl fmt::Display for Match {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Convert {
     /// The packs digest (`packs_sha256`): what the linked engine loads (docs/adr/0006-data-path.md).
     pub sha256: String,
@@ -112,7 +112,7 @@ pub struct Convert {
     pub packs: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Destination {
     pub url: String,
     pub scheme: String,
