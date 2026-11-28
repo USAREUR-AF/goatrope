@@ -41,6 +41,8 @@ done
 [ -n "$engine_tree" ] || echo "no checkout of goat-transformers ${rev:0:7}: the linked-engine phase will not run" >&2
 
 [ "${#versions[@]}" -gt 0 ] || versions=(24.04 26.04)
+# encap = "udp" (Foo-over-UDP) needs the kernel's fou module; a container cannot load modules, so the host does
+lsmod 2>/dev/null | grep -qw fou || modprobe fou 2>/dev/null || sudo -n modprobe fou 2>/dev/null || echo "fou not loaded: the encap udp phases fail" >&2
 rc=0
 
 wait_systemd() {
@@ -109,7 +111,7 @@ for v in "${versions[@]}"; do
 
     start "$c" "$v"
     engine_packs "$c"
-    phase "$c" "$log" listen uninstall send linked-engine components relay boundary uninstall relay-service relay-recreate relay-tcp flows units erspan proxy relay-filter fragments l2 relay-recreate-l2 relay-kernel
+    phase "$c" "$log" listen uninstall send linked-engine components relay boundary uninstall relay-service relay-recreate relay-tcp flows units erspan proxy relay-filter fragments l2 relay-recreate-l2 relay-kernel l2-udp
     docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl" 2>/dev/null || true
     docker rm -f "$c" >/dev/null
 
@@ -127,6 +129,10 @@ for v in "${versions[@]}"; do
     phase "$k" "$log" mirror-collector
     phase "$c" "$log" mirror
     phase "$k" "$log" mirror-arrived
+    # the same in UDP (encap = "udp"), with GRE dropped on the collector's WireGuard interface
+    phase "$k" "$log" mirror-collector-udp
+    phase "$c" "$log" mirror-udp
+    phase "$k" "$log" mirror-arrived-udp
     for x in "$c" "$k"; do
         docker exec "$x" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl" 2>/dev/null || true
         docker rm -f "$x" >/dev/null

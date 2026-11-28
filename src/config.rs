@@ -63,6 +63,8 @@ pub struct Tap {
 #[derive(Debug, Clone)]
 pub struct Mirror {
     pub ports: Vec<String>,
+    /// how the ERSPAN packets cross the underlay: GRE, or GRE in UDP (FOU)
+    pub encap: Encap,
     /// the interface the ERSPAN packets leave by (the mesh interface); never a tap port
     pub underlay: String,
     pub local: String,
@@ -88,6 +90,28 @@ pub struct Erspan {
     pub gre_key: i64,
     /// 1: ERSPAN type II; 2: type III
     pub version: i64,
+    /// how the mirror arrives: GRE, or GRE in UDP (FOU) to a port this machine opens
+    pub encap: Encap,
+}
+
+/// How a GRE tunnel (the remote mirror's ERSPAN, a layer-2 lane's GRETAP) crosses its underlay
+/// (ADR 0004, Amendment: encapsulation). A mesh policy narrower than "all protocols" drops GRE,
+/// IP protocol 47; in UDP (Foo-over-UDP, to the declared port) it passes as UDP does. It depends on
+/// the operator's mesh policy, which goatrope cannot see, so it is declared, with no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encap {
+    Gre,
+    Udp(u16),
+}
+
+impl Encap {
+    /// "gre", or "udp port N"
+    pub fn describe(&self) -> String {
+        match self {
+            Encap::Gre => "gre".into(),
+            Encap::Udp(p) => format!("udp port {p}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +272,8 @@ pub struct Relay {
 pub struct L2 {
     pub name: String,
     pub port: String,
+    /// how the GRETAP packets cross the mesh: GRE, or GRE in UDP (FOU)
+    pub encap: Encap,
     /// the far end's tunnel address on remote_interface
     pub peer: String,
     /// this end's tunnel address, held by remote_interface
@@ -356,6 +382,28 @@ fn int(table: &Table, key: &str, where_: &str, lo: i64, hi: i64) -> R<i64> {
     match table.get(key) {
         Some(Value::Integer(v)) if lo <= *v && *v <= hi => Ok(*v),
         _ => err(format!("{where_}.{key} must be a whole number from {lo} to {hi}")),
+    }
+}
+
+/// `encap` ("gre" or "udp", required, no default) and, with "udp", `udp_port` (required).
+fn encap(t: &Table, w: &str) -> R<Encap> {
+    match t.get("encap").and_then(|v| v.as_str()) {
+        Some("gre") => {
+            if t.contains_key("udp_port") {
+                return err(format!("{w}.udp_port applies only with encap = \"udp\""));
+            }
+            Ok(Encap::Gre)
+        }
+        Some("udp") => {
+            if !t.contains_key("udp_port") {
+                return err(format!("{w}: encap = \"udp\" needs udp_port, the UDP port the GRE packets go to"));
+            }
+            Ok(Encap::Udp(int(t, "udp_port", w, 1, 65535)? as u16))
+        }
+        _ => err(format!(
+            "{w}.encap must be \"gre\" (IP protocol 47; a mesh policy must allow all protocols between the two ends) or \"udp\" \
+             (GRE in UDP to udp_port; passes a policy that allows UDP)"
+        )),
     }
 }
 
@@ -652,8 +700,8 @@ fn mirror_table(v: &Value, i: usize, mode: &str, tap_ports: &[String]) -> R<Mirr
     keys(
         t,
         &w,
-        &["ports", "underlay", "local", "remote", "session_id", "filter"],
-        &["ports", "underlay", "local", "remote", "session_id"],
+        &["ports", "underlay", "local", "remote", "session_id", "filter", "encap", "udp_port"],
+        &["ports", "underlay", "local", "remote", "session_id", "encap"],
     )?;
     // as [tap.record]: an inline bridge port sees both directions, so one is the whole link
     let ports = port_list(&t["ports"], &format!("{w}.ports"), 1, if mode == "inline" { 1 } else { 2 })?;
@@ -676,14 +724,15 @@ fn mirror_table(v: &Value, i: usize, mode: &str, tap_ports: &[String]) -> R<Mirr
     }
     let gre_key = int(t, "session_id", &w, 0, 1023)?;
     let filter = if t.contains_key("filter") { string(t, "filter", &w)? } else { String::new() };
-    Ok(Mirror { ports, underlay, local, remote, gre_key, filter })
+    let encap = encap(t, &w)?;
+    Ok(Mirror { ports, underlay, local, remote, gre_key, filter, encap })
 }
 
 fn erspan_table(v: &Value, port: &str) -> R<Erspan> {
     let w = "[tap.erspan]";
     let t = as_table(v, w)?;
     let req = ["underlay", "local", "remote", "session_id", "version"];
-    keys(t, w, &req, &req)?;
+    keys(t, w, &[&req[..], &["encap", "udp_port"]].concat(), &req)?;
     let underlay = ifname(&t["underlay"], &format!("{w}.underlay"))?;
     if underlay == port {
         return err(format!("{w}.underlay is the tap port; the mirror arrives on another interface, which holds {w}.local"));
@@ -701,7 +750,9 @@ fn erspan_table(v: &Value, port: &str) -> R<Erspan> {
         Value::Integer(n) if *n == 1 || *n == 2 => *n,
         _ => return err(format!("{w}.version must be 1 (ERSPAN type II) or 2 (type III)")),
     };
-    Ok(Erspan { underlay, local, remote, gre_key, version })
+    // optional here, unlike on a mirror or a lane: 0.2.0 declared no encap, and a switch sends GRE
+    let encap = if t.contains_key("encap") || t.contains_key("udp_port") { encap(t, w)? } else { Encap::Gre };
+    Ok(Erspan { underlay, local, remote, gre_key, version, encap })
 }
 
 /// The parts of a URL Python's urllib.parse.urlsplit gives: scheme, hostname, port, path.
@@ -1384,8 +1435,8 @@ fn l2_lanes(v: &Value, remote_if: &str, link_if: &str, tap: Option<&Tap>, bnd: O
     for (j, item) in items.iter().enumerate() {
         let w = format!("[[relay.l2]][{j}]");
         let t = as_table(item, &w)?;
-        let req = ["name", "port", "peer", "local", "key", "accept_layer2", "ethertypes", "macs"];
-        keys(t, &w, &req, &req)?;
+        let req = ["name", "port", "peer", "local", "key", "accept_layer2", "ethertypes", "macs", "encap"];
+        keys(t, &w, &[&req[..], &["udp_port"]].concat(), &req)?;
         let name = match &t["name"] {
             Value::String(s) if is_name(s) && s.len() <= 11 => s.clone(),
             other => {
@@ -1473,7 +1524,8 @@ fn l2_lanes(v: &Value, remote_if: &str, link_if: &str, tap: Option<&Tap>, bnd: O
                 return err(format!("{w}: lane {} has the same peer, local and key; each lane needs its own key", pystr(&other.name)));
             }
         }
-        lanes.push(L2 { name, port, peer, local, key, ethertypes, macs });
+        let encap = encap(t, &w)?;
+        lanes.push(L2 { name, port, encap, peer, local, key, ethertypes, macs });
     }
     Ok(lanes)
 }
@@ -1584,6 +1636,7 @@ key = 4242
 accept_layer2 = true
 ethertypes = ["0x0806", "0x0800"]
 macs = ["02:00:00:00:b0:01"]
+encap = "gre"
 "#;
 
     #[test]
@@ -1699,9 +1752,31 @@ CONVERT
     }
 
     #[test]
+    fn erspan_encap_defaults_to_gre_as_in_0_2_0() {
+        // a 0.2.0 [tap.erspan], with no encap: it still parses, as GRE
+        let v020 = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"erspan\"\nports = [\"grspan0\"]\nmanagement = \"eth0\"\n\
+                    [tap.erspan]\nunderlay = \"eth1\"\nlocal = \"192.0.2.10\"\nremote = \"198.51.100.1\"\nsession_id = 100\nversion = 1\n\
+                    [tap.record]\nports = [\"grspan0\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n";
+        let t = parse(v020, "x.toml").unwrap().tap.unwrap();
+        assert_eq!(t.erspan.unwrap().encap, Encap::Gre);
+        let udp = v020.replace("version = 1\n", "version = 1\nencap = \"udp\"\nudp_port = 4790\n");
+        assert_eq!(parse(&udp, "x.toml").unwrap().tap.unwrap().erspan.unwrap().encap, Encap::Udp(4790));
+        // a udp_port with no encap is not taken as "udp": the key that says so is missing
+        assert!(e(&v020.replace("version = 1\n", "version = 1\nudp_port = 4790\n")).contains("encap must be \"gre\""));
+    }
+
+    #[test]
     fn mirrors() {
-        let m = "\n[[tap.mirror]]\nports = [\"tp0\"]\nunderlay = \"wt0\"\nlocal = \"198.51.100.1\"\nremote = \"198.51.100.2\"\nsession_id = 7\n";
+        let m = "\n[[tap.mirror]]\nports = [\"tp0\"]\nunderlay = \"wt0\"\nlocal = \"198.51.100.1\"\nremote = \"198.51.100.2\"\nsession_id = 7\nencap = \"gre\"\n";
         let t = parse(&(INLINE.to_string() + m), "x.toml").unwrap().tap.unwrap();
+        assert_eq!(t.mirrors[0].encap, Encap::Gre);
+        // encap is declared, with no default; udp_port goes with udp only
+        assert!(e(&(INLINE.to_string() + &m.replace("encap = \"gre\"\n", ""))).contains("missing required key(s) encap"));
+        assert!(e(&(INLINE.to_string() + &m.replace("\"gre\"", "\"vxlan\""))).contains("encap must be \"gre\""));
+        assert!(e(&(INLINE.to_string() + &m.replace("\"gre\"", "\"udp\""))).contains("needs udp_port"));
+        assert!(e(&(INLINE.to_string() + m + "udp_port = 4790\n")).contains("applies only with encap = \"udp\""));
+        let u = parse(&(INLINE.to_string() + &m.replace("\"gre\"", "\"udp\"") + "udp_port = 4790\n"), "x.toml").unwrap();
+        assert_eq!(u.tap.unwrap().mirrors[0].encap, Encap::Udp(4790));
         assert_eq!((t.mirrors.len(), t.mirrors[0].gre_key, t.mirrors[0].filter.as_str()), (1, 7, ""));
         assert!(e(&(INLINE.to_string() + &m.replace("[\"tp0\"]", "[\"tp0\", \"tp1\"]"))).contains("exactly 1"));
         assert!(e(&(INLINE.to_string() + &m.replace("wt0", "tp1"))).contains("is a tap interface"));

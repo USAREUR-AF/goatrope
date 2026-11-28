@@ -181,6 +181,45 @@ ERSPANVersion={}
     )
 }
 
+/// The Foo-over-UDP port an erspan listen source with encap = "udp" receives on: what arrives there
+/// is handed to GRE, and so to the erspan interface, as if it had come as IP protocol 47.
+fn fou_netdev(port: u16) -> String {
+    format!(
+        "{}# listen, erspan, encap udp: GRE in UDP to port {port} is received as GRE
+[NetDev]
+Name=grfou-{port}
+Kind=fou
+
+[FooOverUDP]
+Encapsulation=FooOverUDP
+Port={port}
+Protocol=47
+",
+        header(&decl())
+    )
+}
+
+/// The Foo-over-UDP ports a declaration opens: the erspan listen source's and each lane's.
+pub fn fou_ports(cfg: &Config) -> Vec<u16> {
+    let mut v: Vec<u16> = cfg
+        .tap
+        .iter()
+        .filter_map(|t| t.erspan.as_ref())
+        .filter_map(|e| match e.encap {
+            config::Encap::Udp(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    for l in cfg.relay.iter().flat_map(|r| r.l2.iter()) {
+        if let config::Encap::Udp(p) = l.encap {
+            v.push(p);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// The GRE sequence flags of an erspan interface, as `ip -d link` shows them.
 fn erspan_seq(port: &str) -> String {
     let d = su::run(&["ip", "-d", "link", "show", "dev", port]).stdout;
@@ -320,6 +359,12 @@ pub fn render(cfg: &Config, nm_present: bool) -> BTreeMap<String, String> {
     }
     if let Some(e) = &tap.erspan {
         files.insert(format!("{NET}/03-goatrope-{}.netdev", tap.ports[0]), erspan_netdev(&tap.ports[0], e));
+        if let config::Encap::Udp(port) = e.encap {
+            // GRE in UDP: networkd opens the port at every boot, and the fou module loads before it
+            files.insert(format!("{NET}/03-goatrope-fou-{port}.netdev"), fou_netdev(port));
+            let (path, text) = crate::fou::modules_file(&header(&decl()));
+            files.insert(path, text);
+        }
     }
     files.extend(mirror::render(tap, &header(&decl())));
     files.insert(SYSCTL.into(), sysctl_file(cfg));
@@ -763,7 +808,15 @@ fn install_software() -> std::io::Result<()> {
     su::write_file(&format!("{LIB}/VERSION"), &format!("{}\n", crate::version()), 0o644)
 }
 
+/// Whether the declaration carries GRE in UDP anywhere (encap = "udp").
+fn uses_fou(cfg: &Config) -> bool {
+    !fou_ports(cfg).is_empty() || cfg.tap.iter().flat_map(|t| t.mirrors.iter()).any(|m| matches!(m.encap, config::Encap::Udp(_)))
+}
+
 fn refuse_all(cfg: &Config) -> R<()> {
+    if uses_fou(cfg) && !crate::fou::load() {
+        return refuse("encap = \"udp\" needs the kernel's fou module (Foo-over-UDP), and it cannot be loaded (modprobe fou)");
+    }
     if cfg.tap.is_none() {
         // a relay alone: the relay checks its own interfaces when it starts, and a refusal leaves its unit failed
         return platform();
@@ -843,6 +896,18 @@ pub fn install(cfg: &Config) -> R<()> {
         if state["ports"].get(p).is_none() && !made {
             state["ports"][p] = snapshot_port(p);
         }
+    }
+    // a Foo-over-UDP port the previous declaration opened and this one does not is closed
+    let ports_now = fou_ports(cfg);
+    for p in state["fou_ports"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()) {
+        if !ports_now.contains(&(p as u16)) {
+            crate::fou::del_port(p as u16);
+        }
+    }
+    state["fou_ports"] = json!(ports_now);
+    // the relay unit cannot load modules, and the boot file loads fou only from the next boot on
+    if uses_fou(cfg) {
+        crate::fou::load(); // refuse_all has checked that it loads
     }
     let dropped_mirrors = state["mirrors"].clone(); // undone below, once their files are gone
     state["mirrors"] = tap_cfg.map(mirror::state).unwrap_or_else(|| json!([]));
@@ -1023,6 +1088,10 @@ pub fn uninstall(purge: bool) -> R<()> {
         su::run(&["ip", "link", "del", BRIDGE]);
     }
     mirror::undo(&state["mirrors"], &Value::Null);
+    // networkd does not close a Foo-over-UDP port whose file is gone, nor does a stopped relay
+    for p in state["fou_ports"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()) {
+        crate::fou::del_port(p as u16);
+    }
     // links goatrope made (the erspan interface): networkd does not remove a netdev whose file is gone
     if let Some(made) = state["created_links"].as_array() {
         for l in made.iter().filter_map(|v| v.as_str()) {
@@ -1408,6 +1477,16 @@ fn check_tap(cfg: &Config, tap: &Tap) -> Vec<Item> {
             "an erspan interface",
             k.unwrap_or_else(|| "absent".into()),
         );
+        if let config::Encap::Udp(port) = e.encap {
+            let open = crate::fou::has_port(port);
+            item(
+                &mut items,
+                format!("erspan-fou:{port}"),
+                Some(open),
+                format!("Foo-over-UDP port {port} open for GRE (encap udp)"),
+                if open { format!("port {port} open for GRE") } else { format!("port {port} not open") },
+            );
+        }
         let seq = erspan_seq(p);
         item(&mut items, format!("erspan-sequence:{p}"), Some(seq == "oseq"), "oseq (a sender that restarts is accepted)", seq);
         let held = su::addresses(&e.underlay).iter().any(|a| a.split('/').next() == Some(e.local.as_str()));

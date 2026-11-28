@@ -108,6 +108,8 @@ local = "192.0.2.10"               # an address the underlay holds
 remote = "198.51.100.20"           # the collector
 session_id = 7                     # 0 to 1023, one per mirror
 filter = ""                        # optional: a BPF filter; "" or absent for every frame
+encap = "udp"                      # "gre", or "udp" with udp_port (below: GRE or GRE in UDP)
+udp_port = 4790
 ```
 
 `examples/` holds an inline tap (`inline.toml`), a listen tap behind a passive copper tap
@@ -418,6 +420,8 @@ built; tested in network namespaces on Ubuntu 24.04 and 26.04 and in the emulate
 | `accept_layer2` | yes, `true` | the operator's acceptance of the lane by name |
 | `ethertypes` | yes, 1 to 16 | e.g. `["0x0806", "0x0800"]`. A VLAN tag (0x8100, 0x88a8, 0x9100) is refused, because the filter sees only the outer EtherType |
 | `macs` | yes, 1 to 64 | source MAC addresses accepted from across the tunnel; group and all-zero addresses are refused |
+| `encap` | yes | `"gre"` or `"udp"`, the same at both ends ([GRE or GRE in UDP](#gre-or-gre-in-udp)) |
+| `udp_port` | with `"udp"` | the UDP port both ends send to and open, 1 to 65535 |
 
 The relay makes the lane when it starts, and owns it while it runs:
 
@@ -444,6 +448,29 @@ Each end needs a WireGuard peer that handshakes: when neither end sends a persis
 other traffic to the peer renews it. The relay prints a warning at start when this end's peer
 has none.
 
+## GRE or GRE in UDP
+
+The remote mirror (ERSPAN) and the layer-2 lane (GRETAP) are GRE, IP protocol 47. A mesh
+access policy that allows only some protocols (NetBird's offer all, TCP, UDP or ICMP) drops
+GRE, so `[[tap.mirror]]` and `[[relay.l2]]` each declare `encap`, with no default, and
+`[tap.erspan]` may (it defaults to `"gre"`, what a switch sends and what 0.2.0 received)
+([ADR 0004](docs/adr/0004-relay-1-0.md), Amendment: encapsulation):
+
+| `encap` | On the mesh | The mesh policy between the two ends must allow |
+|---|---|---|
+| `"gre"` | GRE, IP protocol 47 | all protocols |
+| `"udp"` | the same GRE packet in UDP to `udp_port` (Foo-over-UDP, the kernel's `fou`) | UDP |
+
+With `"udp"`, the sender's GRE interface carries `encap fou encap-sport auto encap-dport
+<udp_port>`, and the receiver opens the port (`ip fou add port <udp_port> ipproto 47`), which
+hands what arrives to GRE as if it came as protocol 47. Each packet is 8 bytes longer; a
+1,514-byte frame crosses as two outer fragments either way. The `fou` module loads at boot from
+`/etc/modules-load.d/goatrope-fou.conf`, and install loads it (and refuses when it cannot).
+`check` reports each GRE interface's encapsulation and each port that must be open
+(`erspan-fou:<port>`, `l2:<name>:fou`); uninstall closes the ports. A policy narrowed while a
+lane carries traffic does not stop it at once: its GRE flow is established in connection
+tracking, which the mesh's filter accepts first. A mirror, sent one way, stops at once.
+
 ## Remote mirror
 
 Status: built; tested in network namespaces on Ubuntu 24.04 and 26.04, between two
@@ -466,8 +493,12 @@ both. A listen port is mirrored at ingress; its egress drop stays.
 - `check` reports the interface (kind, session, addresses, fragmentation, MTU, up, IPv6
   off), the underlay address, the route to the collector, and each tc filter; exit 3 when
   one is missing or differs. goatrope-ports puts back a removed filter at boot or restart.
+- `encap` (`"gre"` or `"udp"` with `udp_port`) is how it crosses the mesh ([GRE or GRE in
+  UDP](#gre-or-gre-in-udp)). With `"udp"`, goatrope-ports sets the interface's encapsulation
+  (systemd-networkd makes the interface and cannot make it in UDP).
 - A goatrope listen tap with `source = "erspan"` is a collector, its underlay the mesh
-  interface; so is any ERSPAN receiver. The collector accepts a sender that restarted
+  interface, with the same `encap` and `udp_port` (with `"udp"`, systemd-networkd opens the
+  port at every boot); so is any ERSPAN receiver for `"gre"`. The collector accepts a sender that restarted
   (its interface keeps `oseq` and drops the receive sequence check).
 
 ## Tests

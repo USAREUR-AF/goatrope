@@ -10,6 +10,7 @@ pub mod config;
 pub mod engine;
 pub mod flow;
 pub mod flow_health;
+pub mod fou;
 pub mod kpath;
 pub mod l2;
 pub mod link;
