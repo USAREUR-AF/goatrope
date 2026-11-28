@@ -36,6 +36,7 @@ On main at the time of the run, with the relay following its interfaces (below).
 | Address proxy (`proxy`) | taken 6.0 s after start, after the ARP probe; ARP answered 10 of 10; 50 of 50 to the target from the proxy address and 50 of 50 back; 50 of 50 from the link to `<proxy address>:7100` reached the remote; removed 7 s after the remote left the mesh, 0 of 3 ARP answered after; taken back 6 s after it rejoined, 20 of 20 | removed within 180 s of the last handshake |
 | The service under a mesh client (`service`) | `systemctl restart netbird` (wt0 made again, a new index): the relay restarted once and forwarded again 7 to 8 s later, 20 of 20. NetBird stopped 2 minutes: the unit stayed active, `check` said "waiting for wt0". NetBird started: the first datagram through 1 s after; 11 of 20 crossed while NetBird settled its peer connection, then 20 of 20; `check` 0 | `relay-recreate`: wg0 gone 90 s, back, traffic 2 to 3 s later |
 | Layer-2 lane (`l2`) | both ends up 2.2 s after start; ARP and IPv4 both ways 20 of 20; a 1,514-byte frame with DF set across MTU 1,280, 10 of 10; a declared EtherType 50 of 50; an undeclared EtherType dropped at the port (0 of 30 crossed, 30 counted) and an undeclared source MAC dropped from the tunnel (0 of 30, 30 counted); NetBird restarted on a: carries traffic 8 s later; the remote left the mesh: lane down 6 s later; it rejoined: up 3 s later | `l2`, `relay-recreate-l2` |
+| Remote mirror (`mirror`) | an inline tap on machine a mirrors to a goatrope listen tap (source `erspan`, underlay `wt0`) on machine b: the mirror interface sent exactly the 160 copies its filter passes; every mirrored frame arrived (30 of 30 and 30 of 30 from the two sides of the link, 50 of 50 small, 50 of 50 full-size), the 1,514-byte frames whole across MTU 1,280; 0 of 20 filtered frames and nothing else arrived | `mirror`, `mirror-arrived` |
 | IP forwarding | off on `wt0`, `r0` and the lane's interfaces at every sample; NetBird as a plain peer does not turn it on | the same |
 
 ### What the mesh does that namespaces do not
@@ -54,16 +55,16 @@ The layer-2 lane (GRETAP) and the remote mirror (ERSPAN) are GRE, IP protocol 47
 policies offer protocol all, TCP, UDP or ICMP, so GRE between two machines needs a policy with
 protocol all between them.
 
-| Policy between the two machines | Lane | Relay UDP | Plain GRETAP between the machines |
-|---|---|---|---|
-| protocol all | 10 of 10 pings | 20 of 20 | 5 of 5 |
-| UDP and TCP only | 0 of 10 | 20 of 20 | 0 of 5 |
-| protocol all again | 10 of 10 | 20 of 20 | 5 of 5 |
+| Policy between the two machines | Mirror | Lane | Relay UDP | Plain GRETAP between the machines |
+|---|---|---|---|---|
+| protocol all | 50 of 50 frames | 10 of 10 pings | 20 of 20 | 5 of 5 |
+| UDP and TCP only | 0 of 50 | 0 of 10 | 20 of 20 | 0 of 5 |
+| protocol all again | 50 of 50 | 10 of 10 | 20 of 20 | 5 of 5 |
 
 Narrowing the policy does not stop a lane that is already carrying traffic: its GRE flow is
 established in connection tracking, which NetBird's input filter accepts first (10 of 10 pings
 still crossed). It stops when its connection tracking entry goes (0 of 10 once the tables were
-emptied).
+emptied). A mirror sends one way, so its flow is never established, and it stops at once.
 
 ## Throughput across the mesh
 
@@ -86,7 +87,6 @@ in [performance.md](performance.md).
 | Feature | Status |
 |---|---|
 | Multicast (ADR 0004 module 3) | not on main |
-| Remote mirror (ADR 0004 module 5) | not on main |
 | Two machines on two hosts, a NetBird relay path (no P2P), a hardware link | not measured |
 
 ## Run it
@@ -94,7 +94,7 @@ in [performance.md](performance.md).
 ```
 tests/mesh/lab.sh up
 tests/mesh/lab.sh push
-tests/mesh/lab.sh test relay relay-tcp proxy service l2 policy policy-lane bench
+tests/mesh/lab.sh test relay relay-tcp proxy service mirror l2 policy policy-mirror policy-lane bench
 tests/mesh/lab.sh down
 ```
 
