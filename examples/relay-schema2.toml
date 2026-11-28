@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 U.S. Federal Government (in countries where recognized)
+# SPDX-License-Identifier: Apache-2.0
+#
+# The relay with an address proxy and a layer-2 lane, written as flows (schema 2,
+# docs/adr/0007-one-flow-model.md). `goatrope validate --flows` prints any declaration this way.
+# Each flow's name is the one its kind and ports give it.
+schema = 2
+
+[transport.mesh]
+kind = "mesh"
+interface = "wt0"                 # the mesh's kernel WireGuard interface
+
+[link]
+interface = "eth1"                # the relay's own place on the sensor's network
+address = "192.0.2.50/24"
+
+# a controller on the mesh and a sensor on the link exchange datagrams; on the link the
+# controller appears as 192.0.2.60
+[[flow]]
+name = "relay-udp-40000"
+from = { peer = "203.0.113.20", via = "mesh", protocol = "udp", port = 40000 }
+to = { link = "192.0.2.10", port = 40000 }
+replies = true
+appear_as = "192.0.2.60"
+
+# a machine on the link opens TCP connections to a mesh peer
+[[flow]]
+name = "relay-tcp-link-7300"
+from = { link = ["192.0.2.10"], protocol = "tcp", port = 7300 }
+to = { peer = "203.0.113.20", via = "mesh", port = 7300 }
+max_connections = 16
+
+# one dedicated port bridged to one peer, accepted by name (ADR 0002)
+[[flow]]
+name = "lane-lane0"
+from = { port = "eth2" }
+to = { peer_l2 = "203.0.113.21", via = "mesh", key = 4242, local = "203.0.113.20", encap = "udp", udp_port = 4791 }
+filter = { ethertypes = ["0x0806", "0x0800"], macs = ["02:00:00:00:b0:01"] }
+replies = true
+accept = ["layer2"]

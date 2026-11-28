@@ -213,6 +213,21 @@ The lane above declares no `[link]` rule it does not use (#33). The tap itself (
 management interface, speed) keeps its own table, `[tap]`: it describes the machine's ports,
 not a path, and every tap flow names its port.
 
+### What schema 2 holds in this version
+
+Schema 2 is built (`src/schema2.rs`). A schema 2 file is translated into the schema 1 tables
+and validated by the same code; a refusal names the flow (`[[flow]] "relay-udp-40000"`), not
+the table. Where the schema 1 tables cannot say something, schema 2 refuses it in this version:
+
+| Limit | Why |
+|---|---|
+| A flow's `name` is the name its kind and ports give it (`relay-udp-40000`, `send-feed-a`, `lane-lane0`, `record-eth1`, `mirror-7`, `decode-x`) | the installed state, the health records and the registry know flows by these names |
+| One `[transport.<name>]` | the relay runs over one tunnel |
+| Every recording shares one ring (directory, files, file_mb) and one filter | `[tap.record]` declares one |
+| `carry = "kernel"` on every rule the kernel path can carry, or on none; `accept = ["kernel_path_bypasses_netfilter"]` on all of them or none | `kernel_path` is relay-wide |
+| `[link]` with any relay flow, a lane's included | the relay still requires it (#33) |
+| A relay rule from the link, a TCP rule and a lane always take replies | as their schema 1 tables do |
+
 ## How the old tables stay accepted
 
 - **Two schemas, one model.** `schema = 1` (today's tables) and `schema = 2` (flows) both

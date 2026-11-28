@@ -122,8 +122,10 @@ remote mirror (`inline-mirror.toml`).
 The tables above are schema 1. [ADR 0007](docs/adr/0007-one-flow-model.md) (Accepted) makes
 every path a flow with a source, a destination, a filter, a transform and a carriage, keeps
 schema 1 accepted through 1.x, and adds a per-flow health record. Built: the flows, `goatrope
-flows`, the per-flow health record and the per-flow `check` and `status` blocks; schema 2 and
-per-flow supervision are designed, not built.
+flows`, the per-flow health record, the per-flow `check` and `status` blocks, and schema 2:
+a file with `schema = 2` declares `[tap]` (the ports), `[transport.<name>]`, `[link]` and one
+`[[flow]]` per path, and `goatrope validate --flows` prints any declaration that way
+(`examples/relay-schema2.toml`). Per-flow supervision is designed, not built.
 
 ## Commands
 
@@ -134,7 +136,7 @@ per-flow supervision are designed, not built.
 | `goatrope status` | the mode in plain words, each port's carrier and speed, the bridge, each mirror and the packets it has sent, each recorder and its ring, each send and decoder, the relay's rules and counters, a block per flow (its state, from and to in words, its counts, last message and last error), and the check result |
 | `goatrope check [--json]` | compares the machine with the declaration. Exit **0** matches, **3** differs, anything else is an error (2: invalid or unreadable declaration) |
 | `goatrope uninstall [--purge]` | removes every unit, network file, sysctl and watchdog drop-in install wrote, `relay.health`, the per-flow health records and the relay's boundary interface, deletes the bridge and each mirror's interface and tc filters (the operator's own tc filters stay), and restores each port's offloads, EEE, speed, ARP, IPv6 and up/down state as install found them. Keeps the declaration and recordings unless `--purge` |
-| `goatrope validate` | checks the declaration alone |
+| `goatrope validate [--flows]` | checks the declaration alone; `--flows` prints it in schema 2, as flows |
 | `goatrope flows [--json]` | the declaration's flows ([ADR 0007](docs/adr/0007-one-flow-model.md)), one line each in words; `--json` prints the declared-link manifest goat's link registry imports: each flow's name, link id, owner, source, destinations, filter, transform and health record path |
 | `goatrope relay` | runs the relay in the foreground (`install` runs it as `goatrope-relay.service`) |
 | `goatrope relay-kernel-off` | removes every filter of the relay's kernel path, on any interface, with no declaration needed; the relay unit runs it after the relay stops |
