@@ -45,13 +45,14 @@ The relay's parts, and the data paths under them, each with its status on `main`
 | Batched UDP forwarding | a rule's `receive_buffer_kb` (default 8,192) | built ([ADR 0006](docs/adr/0006-data-path.md)) |
 | UDP forwarding inside the kernel (a tc program), opt-in; netfilter does not see its datagrams | `kernel_path = true`, and `kernel_path_bypasses_netfilter = true` where netfilter has rules for these interfaces | built (ADR 0006) |
 | Conversion in the send process, with the goat-transformers engine linked in | `convert` in a `[[send]]`, with `packs_sha256` | built (ADR 0006) |
-| Every phase on two machines joined by a real NetBird mesh | | not run yet |
+| Every phase on two machines joined by a real NetBird mesh | `tests/mesh/lab.sh` | run on main for every built module but multicast: 129 of 129 results, encap gre and udp, the kernel path included ([mesh-validation.md](docs/mesh-validation.md)) |
 
 Measured in network namespaces on one shared workstation ([performance.md](docs/performance.md)):
 the relay forwards 77,000 to 218,000 datagrams of 64 bytes a second over WireGuard with under
 0.1 % loss in user space and 290,000 to 356,000 with its kernel path, and the linked converter turns 22,581 to 52,666 Remote ID messages a second into
-Cursor on Target, one message in 51 to 115 µs at p99. No hardware link and no real mesh is
-measured yet.
+Cursor on Target, one message in 51 to 115 µs at p99. Across a real NetBird mesh of two virtual
+machines the relay carries 61,607 datagrams of 64 bytes a second with under 0.1 % loss
+([mesh-validation.md](docs/mesh-validation.md)). No hardware link is measured yet.
 
 It runs with no goat component installed. Why it is a repository of its own, and
 what it leaves to other repositories: [ADR 0001](docs/adr/0001-goatrope-is-its-own-repository.md).

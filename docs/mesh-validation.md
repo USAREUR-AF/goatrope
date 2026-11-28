@@ -6,9 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 # goatrope over a real NetBird mesh
 
 Status: measured on a lab of two virtual machines joined by a self-hosted NetBird mesh, on one
-host; no hardware link. Every relay feature on main ran across the mesh's own `wt0` interface
-(kernel WireGuard), with the counts below. ADR 0004's Validation asks for this run before a
-release.
+host; no hardware link. Every relay and tap feature on main at d490104 ran across the mesh's own
+`wt0` interface (kernel WireGuard), with the counts below: 129 results, all passed. Multicast
+(ADR 0004 module 3) is not on main and is not in this run. ADR 0004's Validation asks for this
+run before a release.
 
 ## The lab
 
@@ -27,16 +28,20 @@ network, and the two machines share a QEMU socket segment.
 
 ## Results
 
-On main at the time of the run, with the relay following its interfaces (below).
+On main at d490104. Phases with `GOATROPE_MESH_ENCAP=gre` (the default) and, for the mirror and
+the lane, again with `GOATROPE_MESH_ENCAP=udp`.
 
 | Feature | Across the mesh | In namespaces |
 |---|---|---|
 | Relay UDP (`relay`) | 50 of 50 datagrams to the target from the relay's address, 50 of 50 replies back; one-way rule 20 of 20; a port with no rule 0; on the link only ARP and the allowed datagrams (72 frames, 0 other); a mesh peer that is not the rule's remote denied 10 of 10 | the same rows |
 | TCP and link-initiated traffic (`relay-tcp`) | TCP from the remote 20 of 20; UDP a link machine sends first 50 of 50 with replies; TCP a link machine opens 20 of 20; a link address not in `sources` denied (UDP 10 of 10, TCP 5 of 5); `max_connections = 4`: 4 of 6 held, 2 over the limit | the same rows |
-| Address proxy (`proxy`) | taken 6.0 s after start, after the ARP probe; ARP answered 10 of 10; 50 of 50 to the target from the proxy address and 50 of 50 back; 50 of 50 from the link to `<proxy address>:7100` reached the remote; removed 7 s after the remote left the mesh, 0 of 3 ARP answered after; taken back 6 s after it rejoined, 20 of 20 | removed within 180 s of the last handshake |
-| The service under a mesh client (`service`) | `systemctl restart netbird` (wt0 made again, a new index): the relay restarted once and forwarded again 7 to 8 s later, 20 of 20. NetBird stopped 2 minutes: the unit stayed active, `check` said "waiting for wt0". NetBird started: the first datagram through 1 s after; 11 of 20 crossed while NetBird settled its peer connection, then 20 of 20; `check` 0 | `relay-recreate`: wg0 gone 90 s, back, traffic 2 to 3 s later |
-| Layer-2 lane (`l2`) | both ends up 2.2 s after start; ARP and IPv4 both ways 20 of 20; a 1,514-byte frame with DF set across MTU 1,280, 10 of 10; a declared EtherType 50 of 50; an undeclared EtherType dropped at the port (0 of 30 crossed, 30 counted) and an undeclared source MAC dropped from the tunnel (0 of 30, 30 counted); NetBird restarted on a: carries traffic 8 s later; the remote left the mesh: lane down 6 s later; it rejoined: up 3 s later | `l2`, `relay-recreate-l2` |
-| Remote mirror (`mirror`) | an inline tap on machine a mirrors to a goatrope listen tap (source `erspan`, underlay `wt0`) on machine b: the mirror interface sent exactly the 160 copies its filter passes; every mirrored frame arrived (30 of 30 and 30 of 30 from the two sides of the link, 50 of 50 small, 50 of 50 full-size), the 1,514-byte frames whole across MTU 1,280; 0 of 20 filtered frames and nothing else arrived | `mirror`, `mirror-arrived` |
+| Address proxy (`proxy`) | taken 6.0 s after start, after the ARP probe; ARP answered 10 of 10; 50 of 50 to the target from the proxy address and 50 of 50 back; 50 of 50 from the link to `<proxy address>:7100` reached the remote; removed 8 s after the remote left the mesh, 0 of 3 ARP answered after; taken back 7 s after it rejoined, 20 of 20; removed when the relay stops | removed within 180 s of the last handshake |
+| The service under a mesh client (`service`) | `systemctl restart netbird` (wt0 made again, a new index): the relay restarted once and forwarded again 8 s later, 20 of 20. NetBird stopped 2 minutes: the unit stayed active, `check` said "waiting for wt0". NetBird started: the first datagram through 1 s after; 10 of 20 crossed while NetBird settled its peer connection, then 20 of 20; `check` 0 | `relay-recreate`: wg0 gone 90 s, back, traffic under 1 s later |
+| Layer-2 lane (`l2`), encap gre | both ends up 2.3 s after start; ARP and IPv4 both ways 20 of 20; a 1,514-byte frame with DF set across MTU 1,280, 10 of 10; a declared EtherType 50 of 50; an undeclared EtherType dropped at the port (0 of 30 crossed, 30 counted) and an undeclared source MAC dropped from the tunnel (0 of 30, 30 counted); forwarding off on all four interfaces; NetBird restarted on a: carries traffic 4 s later; the remote left the mesh: lane down 6 s later; it rejoined: up 6 s later | `l2`, `relay-recreate-l2` |
+| Layer-2 lane (`l2`), encap udp | the same 15 rows: up 2.3 s after start, 20 of 20 both ways, the 1,514-byte DF-set frame 10 of 10, the declared EtherType 50 of 50, 0 of 30 and 0 of 30 dropped and counted; carries traffic 4 s after a NetBird restart; down 8 s after the remote left, up 6 s after it rejoined | `l2-udp` |
+| Remote mirror (`mirror`), encap gre | an inline tap on machine a mirrors to a goatrope listen tap (source `erspan`, underlay `wt0`) on machine b: the mirror interface sent exactly the 160 copies its filter passes; every mirrored frame arrived (30 of 30 and 30 of 30 from the two sides of the link, 50 of 50 small, 50 of 50 full-size, 30 of 30 after NetBird restarted at both ends), the 1,514-byte frames whole across MTU 1,280; 0 of 20 filtered frames and nothing else arrived | `mirror`, `mirror-arrived` |
+| Remote mirror (`mirror`), encap udp | the same 17 rows: 160 of 160 sent, every frame arrived (30, 30, 50, 50 and 30 of each), 1,514-byte frames whole, 0 of 20 filtered, nothing else | `mirror-udp`, `mirror-arrived-udp` |
+| Relay kernel path (`kernel`) | NetBird's own netfilter rules see `wt0`, so `kernel_path = true` alone is refused (exit 2, naming the rule); with `kernel_path_bypasses_netfilter = true` 50 of 50 reach the target from the relay's address, all 50 counted in `relay.health` as `kernel_to_link`, 0 failed. Under a NetBird policy that does not allow the rule's UDP port, NetBird drops it for the user-space relay (0 of 20) and the accepted bypass forwards it (20 of 20) | `relay-kernel` |
 | IP forwarding | off on `wt0`, `r0` and the lane's interfaces at every sample; NetBird as a plain peer does not turn it on | the same |
 
 ### What the mesh does that namespaces do not
@@ -55,11 +60,14 @@ The layer-2 lane (GRETAP) and the remote mirror (ERSPAN) are GRE, IP protocol 47
 policies offer protocol all, TCP, UDP or ICMP, so GRE between two machines needs a policy with
 protocol all between them.
 
-| Policy between the two machines | Mirror | Lane | Relay UDP | Plain GRETAP between the machines |
-|---|---|---|---|---|
-| protocol all | 50 of 50 frames | 10 of 10 pings | 20 of 20 | 5 of 5 |
-| UDP and TCP only | 0 of 50 | 0 of 10 | 20 of 20 | 0 of 5 |
-| protocol all again | 50 of 50 | 10 of 10 | 20 of 20 | 5 of 5 |
+| Policy between the two machines | Mirror, encap gre | Lane, encap gre | Mirror, encap udp | Lane, encap udp | Relay UDP | Plain GRETAP between the machines |
+|---|---|---|---|---|---|---|
+| protocol all | 50 of 50 frames | 10 of 10 pings | 50 of 50 | 10 of 10 | 20 of 20 | 5 of 5 |
+| UDP and TCP only | 0 of 50 | 0 of 10 | 50 of 50 | 10 of 10 | 20 of 20 | 0 of 5 |
+| protocol all again | 50 of 50 | 10 of 10 | 50 of 50 | 10 of 10 | 20 of 20 | 5 of 5 |
+
+`encap = "udp"` is what a site declares when its policy between the two machines allows UDP and
+TCP but not every protocol.
 
 Narrowing the policy does not stop a lane that is already carrying traffic: its GRE flow is
 established in connection tracking, which NetBird's input filter accepts first (10 of 10 pings
@@ -69,7 +77,8 @@ emptied). A mirror sends one way, so its flow is never established, and it stops
 ## Throughput across the mesh
 
 `bench` on the lab, relay UDP rule `remote-to-link`, sender on machine b, the link host on
-machine a; 3 s trials, 7 search steps, host load under 1.
+machine a; 3 s trials, 7 search steps, host load under 1; on main with the relay following its
+interfaces (#34), before the encap and kernel path merges.
 
 | Payload | Datagrams/s, loss under 0.1 % | Delivered/s when offered all it can take | `wt0` alone, no relay |
 |---|---|---|---|
@@ -87,6 +96,7 @@ in [performance.md](performance.md).
 | Feature | Status |
 |---|---|
 | Multicast (ADR 0004 module 3) | not on main |
+| The kernel path's throughput across the mesh (`bench-kernel`) | phase written, not run |
 | Two machines on two hosts, a NetBird relay path (no P2P), a hardware link | not measured |
 
 ## Run it
@@ -94,7 +104,8 @@ in [performance.md](performance.md).
 ```
 tests/mesh/lab.sh up
 tests/mesh/lab.sh push
-tests/mesh/lab.sh test relay relay-tcp proxy service mirror l2 policy policy-mirror policy-lane bench
+tests/mesh/lab.sh test relay relay-tcp proxy service mirror l2 policy policy-mirror policy-lane kernel bench
+GOATROPE_MESH_ENCAP=udp tests/mesh/lab.sh test mirror l2 policy-mirror policy-lane
 tests/mesh/lab.sh down
 ```
 
