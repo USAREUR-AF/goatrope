@@ -103,6 +103,24 @@ earlier run, of the program before the length, checksum and MTU checks and the `
 gave 352,596 / 321,924 (64 B) and 363,637 / 372,296 (512 B), with user space at 218,068 /
 169,079 and 160,049 / 166,393.
 
+### Decode-and-send capture under load
+
+10,000 Remote ID messages offered at 2,000 a second to a `[[send]]` with the linked engine and
+one UDP destination, Ubuntu 24.04 (phase `bench-capture`; the busy processes run `while True:
+pass` at normal priority, the confined case uses `systemctl set-property AllowedCPUs=0` on the
+send unit and `taskset -c 0` on 8 busy processes). Messages that reached the destination:
+
+| Condition | One `recv` per frame (before) | TPACKET_V3 ring, 16 MiB | TPACKET_V2 ring, 16 MiB (built) |
+|---|---|---|---|
+| idle | 10,000 | 10,000 | 10,000 |
+| one busy process on every processor | 10,000 | 10,000 | 10,000 |
+| confined to one processor with 8 busy processes there | 10,000 | 10,000 | 10,000 |
+| stopped (SIGSTOP) for 2 s in the middle | 6,219 | 7,574 | 10,000 |
+
+In each case the generator's count and tp0's receive counter were 10,000: the loss was at the
+send process's socket (before) or ring (V3, 2,426 counted as `capture_dropped`). The V3 ring
+hands a part-filled block over every 50 ms, so at this rate its 16 blocks covered 0.8 s.
+
 ## What the numbers say
 
 - **Relay UDP, before.** The relay forwarded 20,000 to 54,000 datagrams a second without

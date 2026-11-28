@@ -5,6 +5,16 @@
 - relay: why it refused (exit 2) or stopped (exit 1) is written to `relay.health` before it exits;
   `check` item `relay-health` and `status` show it, for example `refused 12 s ago: IP forwarding
   is on (ipv4 on r0): ...`, instead of `absent` (#46).
+- decode-and-send captures through a TPACKET_V2 ring of frame slots (`capture_mb`, default 16 MiB:
+  8,192 frames), so a stall or a busy machine loses nothing until the ring is full; what the
+  kernel still drops is counted (`capture_dropped`). Each destination has its own queue and
+  thread: a slow destination drops its own messages, counted, and stalls neither the capture nor
+  the others. Errors are printed at most once every 10 s per destination. The heartbeat and
+  `status` show the counts. Namespace phase `send-capture`; the `linked-engine` phase checks the
+  count and the conversion time apart. In the flow model each send flow's limits carry
+  `capture_mb` and the queue bound, and its health record gives each destination's sent count
+  and, under `goatrope`, `capture_dropped`, `capture_truncated` and `queue_dropped` per destination.
+  Fixes #45.
 - `encap = "gre" | "udp"`, required, no default, on `[[tap.mirror]]` and `[[relay.l2]]`, and
   optional on `[tap.erspan]`, where it defaults to `"gre"`, so a 0.2.0 declaration is unchanged (ADR
   0004, Amendment: encapsulation): `"udp"` carries the same GRE packet in UDP to `udp_port` (Foo-

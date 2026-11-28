@@ -6,6 +6,7 @@
 //! Exit codes: 0 success or match; 2 refused or invalid declaration; 3 check differs; 1 error.
 
 pub mod boundary;
+pub mod capture;
 pub mod config;
 pub mod engine;
 pub mod flow;

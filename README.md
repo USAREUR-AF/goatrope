@@ -151,7 +151,8 @@ fields of goat's link-health record: `state` (`flowing`, `idle`, `waiting`, `hel
 `refused`), `messages_in`, `converted`, `failed`, `sent` per destination, `last_message`,
 `last_error` and a `summary` (messages per second over 10 s, declared senders seen in the last
 60 s). goatrope's own counters (replies, denied, dropped, and the carrier's) are under
-`goatrope`. The relay writes `/var/lib/goatrope/flows/<rule or lane>.health`; each `[[send]]`
+`goatrope`; a send's are `capture_dropped` and `capture_truncated` (the ring) and `queue_dropped`
+per destination. The relay writes `/var/lib/goatrope/flows/<rule or lane>.health`; each `[[send]]`
 writes its own, which `flows/send-<name>.health` links to. A record older than 10 s is a stopped
 flow: `check` has one item per such flow, `flow:<name>:health`, and `check --json` names its
 flow. Relay rules are named `relay-<protocol>-<port>` (`relay-<protocol>-link-<port>` for a rule
@@ -200,6 +201,18 @@ directory, `/var/lib/goatrope/send` (a systemd `StateDirectory`, kept under
 `/var/lib/private/goatrope/send`), so file destinations must be there, and it cannot read
 root-only files such as the boundary transport's private key or goatrope's state file. The packs
 a `convert` names must be readable by others. `uninstall --purge` removes the directory.
+
+Frames are captured through a ring the kernel fills as they arrive (TPACKET_V2, one slot per
+frame of the port's MTU): `capture_mb` (1 to 1,024, 16 when not set) sizes it, and 16 MiB holds
+8,192 frames at an MTU of 1,500, about 4 s at 2,000 frames a second, so a busy machine or a stall
+of the send process loses nothing until the ring is full. Each destination has its own queue
+(8,192 messages) and thread: a destination that is slow or down drops its own messages when its
+queue is full, counted, and the capture and the other destinations go on. The heartbeat
+(`/var/lib/goatrope/send/<name>.health`) and `status` give the frames captured, the frames the
+kernel dropped because the ring was full (`capture_dropped`), frames longer than a slot
+(`capture_truncated`), and per destination the messages sent, the ones that could not be sent
+and the ones dropped. An error is printed at most once every 10 s per destination (and for
+conversions), followed by a count of the ones held back.
 
 A `convert` converts with the goat-transformers engine linked into goatrope
 ([ADR 0006](docs/adr/0006-data-path.md)), the only converter: the send process loads the two
@@ -530,6 +543,11 @@ the host's kernel. No hardware is involved. They cover:
 - decode-and-send to UDP, TCP, HTTP and file destinations, fragment reassembly, and a
   file destination cut at `max_mb`; the send process runs as its own user with `CAP_NET_RAW` only,
   cannot read a root-only key or the state file, and cannot write outside its directory;
+- `send-capture`: at 2,000 messages a second, every message offered is converted and sent with the
+  send process stopped for 2 s, with one busy process on every processor, and confined to one
+  processor with 8 busy processes there (none dropped by the ring); a TCP destination that never
+  reads does not slow a UDP destination beside it (20,000 of 20,000), its own messages are dropped
+  and counted, it writes at most a few journal lines, and `status` shows the drops;
 - `relay-kernel`: off unless declared; with `kernel_path = true` it forwards 200 of 200 allowed
   datagrams, each as the relay's socket sends it, IP and UDP checksums verified in the captured
   frames; crafted packets sent into the tunnel (a UDP checksum of 0, IP options, fragments, bad
