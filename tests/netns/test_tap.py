@@ -4689,9 +4689,7 @@ def recreate_wg0() -> None:
     """Delete wg0 and make it again with the same key, peers and address, as a mesh client does when it restarts."""
     conf = sh("wg showconf wg0").stdout
     sh("ip link del wg0")
-    sh("ip link add wg0 type wireguard")
-    subprocess.run(["wg", "setconf", "wg0", "/dev/stdin"], input=conf, text=True, check=True)
-    sh("ip addr add 10.99.0.1/24 dev wg0 && ip link set wg0 up && sysctl -qw net.ipv4.conf.wg0.forwarding=0")
+    make_wg0(conf)
 
 
 def wg0_handshake(timeout: float = 40) -> float | None:
@@ -4706,9 +4704,13 @@ def wg0_handshake(timeout: float = 40) -> float | None:
 
 
 def make_wg0(conf: str) -> None:
-    sh("ip link add wg0 type wireguard")
-    subprocess.run(["wg", "setconf", "wg0", "/dev/stdin"], input=conf, text=True, check=True)
-    sh("ip addr add 10.99.0.1/24 dev wg0 && ip link set wg0 up && sysctl -qw net.ipv4.conf.wg0.forwarding=0")
+    """wg0 appears whole: made and set up under another name, then renamed. This container forwards by default, so a
+    new interface starts with forwarding on until the sysctl; a relay that sees wg0 in that window refuses, as it must
+    on a machine that forwards (exit 2, not restarted)."""
+    sh("ip link add wgnew type wireguard")
+    subprocess.run(["wg", "setconf", "wgnew", "/dev/stdin"], input=conf, text=True, check=True)
+    sh("sysctl -qw net.ipv4.conf.wgnew.forwarding=0 && ip addr add 10.99.0.1/24 dev wgnew && ip link set wgnew name wg0 "
+       "&& ip link set wg0 up")
 
 
 def first_through(timeout: float = 40) -> float | None:
