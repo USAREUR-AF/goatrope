@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- decode-and-send route guard (#43): a destination is resolved once and the checked address is
+  the one used. UDP and TCP sockets are bound to the device the route left by and checked again
+  every 2 s; a route added later through a tap port or the inline bridge makes the sends fail and
+  be counted. Each HTTP request resolves once and connects only to that checked address. Namespace
+  phase `send`: with a route to a sending destination through the inline bridge, 0 datagrams
+  reached the link and 99 attempts were counted as errors; sending resumed when it was removed.
 - relay: why it refused (exit 2) or stopped (exit 1) is written to `relay.health` before it exits;
   `check` item `relay-health` and `status` show it, for example `refused 12 s ago: IP forwarding
   is on (ipv4 on r0): ...`, instead of `absent` (#46).
