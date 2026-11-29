@@ -586,6 +586,8 @@ impl FlowRecords {
                         ("broken".into(), serde_json::json!(n(&k.broken))),
                         ("bytes_to_link".into(), serde_json::json!(n(&k.bytes_to_link))),
                         ("bytes_to_remote".into(), serde_json::json!(n(&k.bytes_to_remote))),
+                        // segments the listener's source filter refused before the handshake (#48)
+                        ("listener_drops".into(), serde_json::json!(relay_tcp::listener_drops(k.listen_fd.load(Relaxed)))),
                     ],
                     ..Default::default()
                 };
@@ -1651,11 +1653,12 @@ pub fn status(cfg: &Config) {
             let n = |k: &str| x[k].as_u64().unwrap_or(0);
             if rule.protocol == "tcp" {
                 println!(
-                    "         {} open now, {} accepted, {} bytes to the link, {} bytes to the remote, {} denied, {} over the limit, {} could not connect, {} broken",
+                    "         {} open now, {} accepted, {} bytes to the link, {} bytes to the remote, {} refused before the handshake, {} denied, {} over the limit, {} could not connect, {} broken",
                     n("connections"),
                     n("accepted"),
                     n("bytes_to_link"),
                     n("bytes_to_remote"),
+                    n("listener_drops"),
                     n("denied"),
                     n("over_limit"),
                     n("send_errors"),
