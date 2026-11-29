@@ -387,64 +387,72 @@ pub fn preflight(cfg: &Config) -> Result<(), String> {
         None
     };
     for l in &r.l2 {
-        let w = format!("lane {}", l.name);
-        let (br, gt) = (bridge(l), gretap(l));
-        let p = &l.port;
-        if !su::exists(p) {
-            return Err(format!("{w}: no interface {p}"));
+        preflight_lane(l, r, dev.as_ref())?;
+    }
+    Ok(())
+}
+
+/// What a lane needs that the machine-wide checks do not cover: its port is free, its interface
+/// names are not taken, and (on the mesh) this end's address and a peer for the far end are there.
+/// Before the relay starts, and again before a lane that drifted is built again.
+fn preflight_lane(l: &L2, r: &Relay, dev: Option<&nl::WgDevice>) -> Result<(), String> {
+    let w = format!("lane {}", l.name);
+    let (br, gt) = (bridge(l), gretap(l));
+    let p = &l.port;
+    if !su::exists(p) {
+        return Err(format!("{w}: no interface {p}"));
+    }
+    let k = su::kind(p);
+    if p == "lo" || matches!(k.as_deref(), Some("bridge" | "bond" | "wireguard" | "tun" | "vlan" | "gretap" | "erspan")) {
+        return Err(format!("{w}: {p} is a {} interface; a lane port is an Ethernet port", k.unwrap_or_else(|| "loopback".into())));
+    }
+    if let Some(m) = su::master(p).filter(|m| *m != br) {
+        return Err(format!("{w}: {p} is a member of {m}; a lane port is in no other bridge"));
+    }
+    let stacked: Vec<String> = su::uppers(p).into_iter().filter(|u| *u != br).collect();
+    if !stacked.is_empty() {
+        return Err(format!("{w}: {p} carries {}; a lane port carries nothing else", stacked.join(", ")));
+    }
+    let addrs: Vec<String> = su::addresses(p).into_iter().filter(|a| !a.to_lowercase().starts_with("fe80:")).collect();
+    if !addrs.is_empty() {
+        return Err(format!("{w}: {p} has address(es) {}; a lane port has none", addrs.join(", ")));
+    }
+    if crate::sys::read(&format!("/proc/sys/net/ipv6/conf/{p}/disable_ipv6")).as_deref() != Some("1") {
+        return Err(format!(
+            "{w}: IPv6 is on for {p}: the kernel would send neighbor discovery and MLD frames into the lane. Disable it (net.ipv6.conf.{p}.disable_ipv6 = 1)"
+        ));
+    }
+    if crate::link::default_route_devs().contains(p) {
+        return Err(format!("{w}: the default route leaves through {p}"));
+    }
+    if su::master(p).is_none() {
+        let q = su::run(&["tc", "qdisc", "show", "dev", p]).stdout;
+        let ours = filters(l).into_iter().find(|(d, _)| d == p).is_some_and(|(d, want)| filters_match(&d, &want));
+        if (q.contains("clsact") || q.contains("ingress")) && !ours {
+            return Err(format!("{w}: {p} already has a clsact or ingress qdisc; something else filters it"));
         }
-        let k = su::kind(p);
-        if p == "lo" || matches!(k.as_deref(), Some("bridge" | "bond" | "wireguard" | "tun" | "vlan" | "gretap" | "erspan")) {
-            return Err(format!("{w}: {p} is a {} interface; a lane port is an Ethernet port", k.unwrap_or_else(|| "loopback".into())));
+    }
+    for (name, kind) in [(&br, "bridge"), (&gt, "gretap")] {
+        if su::exists(name) && su::kind(name).as_deref() != Some(kind) {
+            return Err(format!("{w}: {name} exists and is not a {kind} interface; goatrope names the lane's {kind} so"));
         }
-        if let Some(m) = su::master(p).filter(|m| *m != br) {
-            return Err(format!("{w}: {p} is a member of {m}; a lane port is in no other bridge"));
+    }
+    if let Some(dev) = dev {
+        if !nl::addresses(&r.remote_interface).iter().any(|a| a.split('/').next() == Some(l.local.as_str())) {
+            return Err(format!("{w}: {} does not hold {}, this end of the lane", r.remote_interface, l.local));
         }
-        let stacked: Vec<String> = su::uppers(p).into_iter().filter(|u| *u != br).collect();
-        if !stacked.is_empty() {
-            return Err(format!("{w}: {p} carries {}; a lane port carries nothing else", stacked.join(", ")));
-        }
-        let addrs: Vec<String> = su::addresses(p).into_iter().filter(|a| !a.to_lowercase().starts_with("fe80:")).collect();
-        if !addrs.is_empty() {
-            return Err(format!("{w}: {p} has address(es) {}; a lane port has none", addrs.join(", ")));
-        }
-        if crate::sys::read(&format!("/proc/sys/net/ipv6/conf/{p}/disable_ipv6")).as_deref() != Some("1") {
+        let peer: IpAddr = l.peer.parse().map_err(|_| format!("{w}: bad peer {}", l.peer))?;
+        let Some(owner) = nl::owner(dev, peer) else {
             return Err(format!(
-                "{w}: IPv6 is on for {p}: the kernel would send neighbor discovery and MLD frames into the lane. Disable it (net.ipv6.conf.{p}.disable_ipv6 = 1)"
+                "{w}: no WireGuard peer on {} is allowed {}; the lane's far end must be a peer of the mesh",
+                r.remote_interface, l.peer
             ));
-        }
-        if crate::link::default_route_devs().contains(p) {
-            return Err(format!("{w}: the default route leaves through {p}"));
-        }
-        if su::master(p).is_none() {
-            let q = su::run(&["tc", "qdisc", "show", "dev", p]).stdout;
-            let ours = filters(l).into_iter().find(|(d, _)| d == p).is_some_and(|(d, want)| filters_match(&d, &want));
-            if (q.contains("clsact") || q.contains("ingress")) && !ours {
-                return Err(format!("{w}: {p} already has a clsact or ingress qdisc; something else filters it"));
-            }
-        }
-        for (name, kind) in [(&br, "bridge"), (&gt, "gretap")] {
-            if su::exists(name) && su::kind(name).as_deref() != Some(kind) {
-                return Err(format!("{w}: {name} exists and is not a {kind} interface; goatrope names the lane's {kind} so"));
-            }
-        }
-        if let Some(dev) = &dev {
-            if !nl::addresses(&r.remote_interface).iter().any(|a| a.split('/').next() == Some(l.local.as_str())) {
-                return Err(format!("{w}: {} does not hold {}, this end of the lane", r.remote_interface, l.local));
-            }
-            let peer: IpAddr = l.peer.parse().map_err(|_| format!("{w}: bad peer {}", l.peer))?;
-            let Some(owner) = nl::owner(dev, peer) else {
-                return Err(format!(
-                    "{w}: no WireGuard peer on {} is allowed {}; the lane's far end must be a peer of the mesh",
-                    r.remote_interface, l.peer
-                ));
-            };
-            if owner.keepalive == 0 {
-                println!(
-                    "goatrope relay: lane {}: the peer for {} has no persistent keepalive here; if neither end sends one, an idle tunnel stops handshaking and the lane stays down",
-                    l.name, l.peer
-                );
-            }
+        };
+        if owner.keepalive == 0 {
+            println!(
+                "goatrope relay: lane {}: the peer for {} has no persistent keepalive here; if neither end sends one, an idle tunnel stops handshaking and the lane stays down",
+                l.name, l.peer
+            );
         }
     }
     Ok(())
@@ -615,34 +623,153 @@ pub fn close_all() -> usize {
     n
 }
 
-/// The relay's 2 s tick: the lane still matches the declaration (else every lane is closed and the
-/// relay stops), and each GRETAP interface follows its peer's handshake.
-pub fn tick(r: &Relay) -> Result<(), String> {
-    for l in &r.l2 {
-        let bad: Vec<String> =
-            inspect(l, r).into_iter().filter(|i| i.ok == Some(false)).map(|i| format!("{}: {}", i.id, crate::tap::show(&i.have))).collect();
-        if !bad.is_empty() {
-            close_all();
-            return Err(format!("lane {} no longer matches the declaration: {}", l.name, bad.join("; ")));
-        }
+/// Each lane supervised on its own (ADR 0007, #54): one that drifts from the declaration is closed and
+/// built again alone, and the relay's rules and other lanes keep running. The relay keeps one, and
+/// calls `tick` every 2 s.
+#[derive(Debug, Default)]
+pub struct Supervisor {
+    lanes: Vec<Lane>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Lane {
+    /// why the lane is closed, while it is: its drift, or why it cannot be built again
+    closed: Option<String>,
+    /// the closing reason is a refusal (a check before building failed), not only drift
+    refused: bool,
+    /// times it was built again after a drift since the relay started
+    rebuilds: u64,
+    /// drifts plus attempts to build it again that failed, since the relay started
+    failures: u64,
+    /// no new attempt before this, after an attempt failed
+    retry_at: Option<std::time::Instant>,
+}
+
+/// How long a lane that could not be built again waits before the next attempt.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A lane's supervision as its flow's health record shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneState {
+    pub closed: Option<String>,
+    pub refused: bool,
+    pub rebuilds: u64,
+    pub failures: u64,
+}
+
+impl Supervisor {
+    pub fn new(r: &Relay) -> Supervisor {
+        Supervisor { lanes: vec![Lane::default(); r.l2.len()] }
     }
-    for l in &r.l2 {
-        let gt = gretap(l);
-        let age = handshake_age(r, l).ok();
-        let fresh = age.is_some_and(|a| a < nl::HANDSHAKE_FRESH_S);
-        let is_up = nl::is_up(&gt).unwrap_or(false);
-        if fresh && !is_up {
-            nl::set_up(&gt).map_err(|e| format!("{gt}: {e}"))?;
-            println!("goatrope relay: lane {} up: the peer for {} handshook {} s ago", l.name, l.peer, age.unwrap_or_default());
-        } else if !fresh && is_up {
-            nl::set_down(&gt).map_err(|e| format!("{gt}: {e}"))?;
-            println!(
-                "goatrope relay: lane {} down: the peer for {} has no handshake in the last {} s",
-                l.name,
-                l.peer,
-                nl::HANDSHAKE_FRESH_S
-            );
+
+    /// The supervision state of the lane named `name`.
+    pub fn state(&self, r: &Relay, name: &str) -> LaneState {
+        r.l2.iter().zip(self.lanes.iter()).find(|(l, _)| l.name == name).map_or_else(LaneState::default, |(_, s)| LaneState {
+            closed: s.closed.clone(),
+            refused: s.refused,
+            rebuilds: s.rebuilds,
+            failures: s.failures,
+        })
+    }
+
+    /// The relay's 2 s tick: a lane that no longer matches the declaration is closed alone and built again
+    /// (after the same checks as at start); each open GRETAP interface follows its peer's handshake.
+    /// Err only when a lane that must close cannot be: the relay then stops, and its unit closes every lane.
+    pub fn tick(&mut self, r: &Relay) -> Result<(), String> {
+        let now = std::time::Instant::now();
+        for (l, s) in r.l2.iter().zip(self.lanes.iter_mut()) {
+            let bad = drift(l, r);
+            if bad.is_empty() {
+                if s.closed.take().is_some() {
+                    println!("goatrope relay: lane {} matches the declaration again", l.name);
+                }
+                s.refused = false;
+                s.retry_at = None;
+                follow_handshake(l, r)?;
+                continue;
+            }
+            if s.closed.is_none() {
+                close(l).map_err(|e| format!("lane {}: {e}", l.name))?;
+                let why = format!("no longer matches the declaration: {}", bad.join("; "));
+                println!("goatrope relay: lane {} {why}; closed and built again alone, the relay's other flows keep running", l.name);
+                s.closed = Some(why);
+                s.failures += 1;
+            }
+            if s.retry_at.is_some_and(|t| now < t) {
+                continue;
+            }
+            match rebuild(l, r) {
+                Ok(()) => {
+                    s.rebuilds += 1;
+                    s.refused = false;
+                    s.retry_at = None;
+                    println!("goatrope relay: lane {} built again ({} since start)", l.name, s.rebuilds);
+                }
+                Err(e) => {
+                    let why = format!("not built again: {e}");
+                    if s.closed.as_deref() != Some(why.as_str()) {
+                        println!("goatrope relay: lane {} {why}; it stays closed, and is tried again every {} s", l.name, RETRY.as_secs());
+                    }
+                    s.closed = Some(why);
+                    s.refused = true;
+                    s.failures += 1;
+                    s.retry_at = Some(now + RETRY);
+                }
+            }
         }
+        Ok(())
+    }
+}
+
+/// The lane's check items that differ from the declaration, as "item: what is there".
+fn drift(l: &L2, r: &Relay) -> Vec<String> {
+    inspect(l, r).into_iter().filter(|i| i.ok == Some(false)).map(|i| format!("{}: {}", i.id, crate::tap::show(&i.have))).collect()
+}
+
+/// Close one lane: its GRETAP interface down, so nothing crosses. The bridge and the port stay.
+fn close(l: &L2) -> Result<(), String> {
+    let gt = gretap(l);
+    if su::exists(&gt) && su::kind(&gt).as_deref() == Some("gretap") {
+        nl::set_down(&gt).map_err(|e| format!("{gt} cannot be set down: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Build one lane again after the checks a start makes; its GRETAP interface stays down until the
+/// handshake is fresh. A failure while building removes what was made, as at start.
+fn rebuild(l: &L2, r: &Relay) -> Result<(), String> {
+    let nf = bridge_nf_on();
+    if !nf.is_empty() {
+        return Err(format!("{} = 1: bridged frames would pass through the firewall and its NAT", nf.join(", ")));
+    }
+    let dev = if r.transport == "mesh" {
+        Some(nl::wg_get(&r.remote_interface).map_err(|e| format!("{}: {e}", r.remote_interface))?)
+    } else {
+        None
+    };
+    preflight_lane(l, r, dev.as_ref())?;
+    if let Err(e) = build(l, r) {
+        teardown(l);
+        return Err(e);
+    }
+    close(l)
+}
+
+/// A lane's GRETAP interface up while its peer's handshake is fresh, down otherwise. Err when it
+/// must go down and cannot.
+fn follow_handshake(l: &L2, r: &Relay) -> Result<(), String> {
+    let gt = gretap(l);
+    let age = handshake_age(r, l).ok();
+    let fresh = age.is_some_and(|a| a < nl::HANDSHAKE_FRESH_S);
+    let is_up = nl::is_up(&gt).unwrap_or(false);
+    if fresh && !is_up {
+        match nl::set_up(&gt) {
+            Ok(()) => println!("goatrope relay: lane {} up: the peer for {} handshook {} s ago", l.name, l.peer, age.unwrap_or_default()),
+            Err(e) => println!("goatrope relay: lane {}: {gt} cannot be set up: {e}", l.name),
+        }
+    } else if !fresh && is_up {
+        nl::set_down(&gt).map_err(|e| format!("lane {}: {gt} cannot be set down: {e}", l.name))?;
+        println!("goatrope relay: lane {} down: the peer for {} has no handshake in the last {} s", l.name, l.peer, nl::HANDSHAKE_FRESH_S);
     }
     Ok(())
 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- relay: each layer-2 lane is supervised on its own (ADR 0007 step 4, #54). A lane that drifts
+  from the declaration (a filter, its bridge or its GRETAP interface removed) is closed alone and
+  built again after the start checks; the relay is not restarted and its rules keep forwarding. A
+  lane that cannot be built again stays closed, its flow record says `refused` and why, and it is
+  retried every 10 s. The record counts rebuilds (`goatrope.rebuilds`). Namespace phase `l2`.
 - relay TCP: a rule's listening socket has a socket filter that passes only SYNs from the rule's
   `remote` or `sources`, so any other sender gets no SYN-ACK and cannot tell the port is open
   (#48). `relay.health` and the rule's flow record count the refused segments as

@@ -479,9 +479,12 @@ The relay refuses to start when the port is not as above, `ip` or `tc` is missin
 interface names are taken by another kind of interface, or `net.bridge.bridge-nf-call-iptables`,
 `-ip6tables` or `-arptables` is 1 (bridged frames would pass through the firewall and its NAT).
 IP forwarding stays off: the relay's forwarding check covers the port, the bridge and the
-GRETAP interface too. Every 2 s the relay re-reads the lane; when any part differs from the
+GRETAP interface too. Every 2 s the relay re-reads each lane; when any part differs from the
 declaration (a filter removed or changed, the bridge or the GRETAP interface deleted, a setting
-changed), it closes every lane and stops (exit 1), and the unit's restart builds the lane again.
+changed), it closes that lane alone and builds it again after the checks a start makes, while its
+rules and other lanes keep running (ADR 0007, per-flow supervision). A lane that cannot be built
+again (its port has gained an address, say) stays closed, its flow record says `refused` and
+why, and it is tried again every 10 s. The relay stops only when a lane that must close cannot.
 `check` reports each part (`l2:<name>:bridge`, `:gretap`, `:port`, `:filters:<interface>`,
 `:bridge-nf-call`); `uninstall` deletes the bridge and the GRETAP interface and removes the
 port's filters. The port's own settings (IPv6, up) are the operator's and are not restored.

@@ -276,6 +276,15 @@ Each flow is supervised on its own (#54). A flow whose parts drift is closed, re
 reported alone. What every flow depends on stops them all: IP forwarding turned on, the
 relay's link filter changed, a transport's interface re-made.
 
+### What per-flow supervision covers in this version
+
+| Flow | Its own parts that can drift | Supervised by |
+|---|---|---|
+| a lane | its bridge, its GRETAP interface, its port's membership, its filters, its Foo-over-UDP port | the relay: closed alone (GRETAP down), built again after the start checks, retried every 10 s while a check fails; the record's state is `held-off` while closed and `refused` while a check fails; each drift and each failed attempt counts in `failed`, so `last_error` says why; `goatrope.rebuilds` counts the rebuilds |
+| a relay UDP or TCP rule | its socket, bound to the relay's interfaces | the relay; a socket depends only on the relay-wide parts (the interfaces, the link filter) |
+| a proxy address | the address and its tunnel | the relay: held off and taken back alone (ADR 0004 §4) |
+| a send, a decoder, a recording | its process | systemd: one unit per flow (`goatrope-send@`, `goatrope-decode@`, `goatrope-record@`) |
+
 ## The per-flow health record (ADR 1260, #21 item 12)
 
 The program that carries a flow writes its record every 2 s to
