@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-11-29)
 
 - relay: each layer-2 lane is supervised on its own (ADR 0007 step 4, #54). A lane that drifts
   from the declaration (a filter, its bridge or its GRETAP interface removed) is closed alone and
