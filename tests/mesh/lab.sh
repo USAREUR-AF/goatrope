@@ -136,7 +136,7 @@ setup_key() {
     local here
     here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ ! -s "$lab/owner-password" ]; then
-        (umask 077; printf '%s' "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')aA1!" > "$lab/owner-password")
+        (umask 0077; printf '%s' "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')aA1!" > "$lab/owner-password")
         vm a "python3 - $http_port setup $owner $(cat "$lab/owner-password")" < "$here/nbapi.py"
     fi
     api POST /api/setup-keys '{"name": "goatrope lab", "type": "reusable", "expires_in": 86400, "usage_limit": 0, "auto_groups": [], "ephemeral": false}' \
