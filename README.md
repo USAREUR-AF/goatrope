@@ -303,6 +303,7 @@ watchdog setting. With a `[tap]` too, it installs both.
 | the relay is running, not hung: it rewrites `/var/lib/goatrope/relay.health` every 2 s | `relay-health`: written in the last 10 s. A relay that refused (exit 2) or stopped (exit 1) leaves the reason there, and the item shows it: `refused 12 s ago: IP forwarding is on (ipv4 on r0): ...`; `status` prints the same |
 | from the link, the machine admits only replies and the rules' ports (below) | `relay-link-filter`: the nft table is the one the relay installed from this declaration |
 | the link interface answers ARP only for its own addresses | `relay-arp:<if>:arp_ignore` 1 and `relay-arp:<if>:arp_announce` 2 |
+| interfaces made later start with forwarding off | `relay-forwarding-default`: `net.ipv4.conf.default.forwarding` and `net.ipv6.conf.default.forwarding` are 0 |
 
 The link is not authenticated, so the relay admits from it only what its rules name. At start it
 installs an nftables table of its own, `inet goatrope_relay`, on the input hook:
@@ -327,6 +328,15 @@ was turned on while it ran, exit 1) is started again. A refusal (exit 2: IPv6 or
 on, an interface missing or not WireGuard, the address not held) is not restarted
 (`RestartPreventExitStatus=2`): the unit stays failed and `check` exits 3 until the cause is
 fixed and the unit is started again.
+
+**The host's default forwarding must be off.** A new interface takes its forwarding setting from
+`net.ipv4.conf.default.forwarding` and `net.ipv6.conf.default.forwarding`. NetBird 0.70.4 keeps
+the value `wt0` is made with: on a host where the default is 1, `wt0` comes back with forwarding
+on after every NetBird restart, and the relay refuses (exit 2, not restarted) with a message that
+names the default. Set both defaults to 0 on a relay host (for example in a file under
+`/etc/sysctl.d/`). goatrope does not set them: the default applies to every interface made later,
+Docker's and other tools' included, so it is the operator's decision for the host. `check` item
+`relay-forwarding-default` reports them.
 
 The relay's sockets are bound to its two interfaces, which the kernel tracks by index. A mesh
 client that restarts or is upgraded deletes its interface and makes it again (NetBird's `wt0`

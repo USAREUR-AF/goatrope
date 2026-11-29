@@ -1072,6 +1072,17 @@ def phase_relay() -> None:
     p = gr("relay", "--config", CFG)
     result(p.returncode == 2 and "IP forwarding is on" in p.stderr,
            "relay refused: IP forwarding on (the kernel would route around the allow rules)", p.stderr.strip()[-120:])
+    # the host's default on: an interface made later starts with forwarding on; the refusal names the default and the fix
+    sh("sysctl -qw net.ipv4.conf.default.forwarding=1")
+    p = gr("relay", "--config", CFG)
+    c = gr("check", "--config", CFG)
+    sh("sysctl -qw net.ipv4.conf.default.forwarding=0")
+    result(p.returncode == 2 and "ipv4 on r0, as net.ipv4.conf.default.forwarding = 1" in p.stderr
+           and "Set net.ipv4.conf.default.forwarding = 0 and net.ipv6.conf.default.forwarding = 0" in p.stderr,
+           "relay refused: forwarding on as the host's default; the refusal names the default and the fix", p.stderr.strip()[-260:])
+    diff = [ln for ln in c.stdout.splitlines() if "relay-forwarding-default" in ln]
+    result(any("DIFF" in ln and "1 for ipv4" in ln for ln in diff), "relay check: the host's default forwarding on is a difference",
+           "; ".join(diff)[:200])
     sh("sysctl -qw net.ipv4.conf.r0.forwarding=0 net.ipv4.conf.wg0.forwarding=0 net.ipv6.conf.all.forwarding=0")
     cap = Capture("linkhost", "l0", "relay-link")
     rx = subprocess.Popen(["ip", "netns", "exec", "linkhost", sys.executable, "-c", """
@@ -5375,6 +5386,9 @@ PHASES["relay-routed"] = phase_relay_routed
 
 if __name__ == "__main__":
     os.makedirs(WORK, exist_ok=True)
+    # a relay host's requirement (README, the relay): interfaces made later start with forwarding off.
+    # A container can start with the default on.
+    sh("sysctl -qw net.ipv4.conf.default.forwarding=0 net.ipv6.conf.default.forwarding=0", check=False)
     for name in sys.argv[1:]:
         if name == "topo-inline":
             topo_inline()

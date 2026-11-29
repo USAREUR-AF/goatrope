@@ -19,6 +19,12 @@
   be counted. Each HTTP request resolves once and connects only to that checked address. Namespace
   phase `send`: with a route to a sending destination through the inline bridge, 0 datagrams
   reached the link and 99 attempts were counted as errors; sending resumed when it was removed.
+- relay: a refusal or stop for IP forwarding names the host's default when it is on (`ipv4 on wt0,
+  as net.ipv4.conf.default.forwarding = 1`) and the fix: set `net.ipv4.conf.default.forwarding`
+  and `net.ipv6.conf.default.forwarding` to 0. A new interface takes the default, and NetBird keeps
+  it, so on a host where the default is 1 `wt0` comes back with forwarding on after each NetBird
+  restart. New `check` item `relay-forwarding-default`; the README lists both defaults at 0 as a
+  relay requirement. goatrope does not change the defaults.
 - relay: why it refused (exit 2) or stopped (exit 1) is written to `relay.health` before it exits;
   `check` item `relay-health` and `status` show it, for example `refused 12 s ago: IP forwarding
   is on (ipv4 on r0): ...`, instead of `absent` (#46).
