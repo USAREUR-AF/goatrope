@@ -63,6 +63,8 @@ pub enum Destination {
     Component { sha256: String, version: String },
     /// a machine on the link
     Link { address: String, port: u16 },
+    /// a multicast group on the link, sent with `ttl` and not looped back
+    LinkGroup { group: String, port: u16, ttl: u8 },
     /// mesh peers at `port` over `transport`
     Peer { addresses: Vec<String>, port: u16, transport: String },
     /// the far end of a layer-2 lane: `local` is this end's tunnel address
@@ -101,6 +103,8 @@ pub enum Transform {
     /// re-sent from goatrope's own address on the destination side; on the link from `appear_as`
     /// (a proxy address that stands for the peer) when one is declared
     Relay { appear_as: Option<String> },
+    /// relayed as unicast, one copy of each datagram to every listed peer (a group rule)
+    Fanout,
 }
 
 /// How the bytes cross. Chosen from the source and the destination.
@@ -211,6 +215,7 @@ impl Destination {
             Destination::Send(d) => d.url.clone(),
             Destination::Component { version, .. } => format!("first-bite {version}"),
             Destination::Link { address, port } => format!("link {}", hostport(address, *port)),
+            Destination::LinkGroup { group, port, ttl } => format!("link group {} (ttl {ttl})", hostport(group, *port)),
             Destination::Peer { addresses, port, transport } => {
                 let a: Vec<String> = addresses.iter().map(|a| hostport(a, *port)).collect();
                 format!("peer {} over {transport}", a.join(", "))
@@ -231,6 +236,7 @@ impl Destination {
             Destination::Send(d) => json!({"send": d.url}),
             Destination::Component { sha256, version } => json!({"component": "first-bite", "version": version, "sha256": sha256}),
             Destination::Link { address, port } => json!({"link": address, "port": port}),
+            Destination::LinkGroup { group, port, ttl } => json!({"link_group": group, "port": port, "ttl": ttl}),
             Destination::Peer { addresses, port, transport } => json!({"peer": addresses, "port": port, "via": transport}),
             Destination::PeerL2 { address, local, key, transport, encap } => {
                 json!({"peer_l2": address, "local": local, "key": key, "via": transport, "encap": encap.describe()})
@@ -293,6 +299,7 @@ impl Transform {
             Transform::Decode { version, .. } => Some(format!("decode with first-bite {version}")),
             Transform::Relay { appear_as: Some(a) } => Some(format!("relayed, on the link as {a}")),
             Transform::Relay { appear_as: None } => Some("relayed".into()),
+            Transform::Fanout => Some("relayed, one copy to each peer".into()),
         }
     }
 
@@ -302,6 +309,7 @@ impl Transform {
             Transform::Convert(c) => json!({"convert": {"from": c.from_format, "to": c.to_format, "packs_sha256": c.sha256}}),
             Transform::Decode { sha256, version } => json!({"decode": {"version": version, "sha256": sha256}}),
             Transform::Relay { appear_as } => json!({"relay": {"appear_as": appear_as}}),
+            Transform::Fanout => json!({"fanout": true}),
         }
     }
 }
@@ -575,12 +583,21 @@ fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
     };
     let own = r.link_address.split('/').next().unwrap_or_default().to_string();
     let kernel = crate::kpath::carries(r, rule);
+    let group = !rule.group.is_empty();
     let (from, to, replies) = if rule.link_initiated() {
+        // a group rule listens at its group on the link, and has no replies
+        let at = if group { rule.group.clone() } else { rule.link_address.clone().unwrap_or(own) };
         (
-            Source::Link { addresses: rule.sources.clone(), port: rule.listen_port, at: rule.link_address.clone().unwrap_or(own) },
-            Destination::Peer { addresses: vec![rule.remote.clone()], port: rule.remote_port, transport: transport.into() },
+            Source::Link { addresses: rule.sources.clone(), port: rule.listen_port, at },
+            Destination::Peer { addresses: rule.remotes.clone(), port: rule.remote_port, transport: transport.into() },
             // UDP: replies from the peer; TCP: the connection's other direction
-            true,
+            !group,
+        )
+    } else if rule.multicast() {
+        (
+            Source::Peer { address: rule.remote.clone(), port: rule.listen_port, transport: transport.into() },
+            Destination::LinkGroup { group: rule.target.clone(), port: rule.target_port, ttl: rule.ttl },
+            false,
         )
     } else {
         (
@@ -595,7 +612,7 @@ fn rule_flow(r: &Relay, rule: &RelayRule, i: usize, transport: &str) -> Flow {
         from,
         to: vec![to],
         filter: Filter::Protocol(rule.protocol.clone()),
-        transform: Transform::Relay { appear_as: rule.link_address.clone() },
+        transform: if group { Transform::Fanout } else { Transform::Relay { appear_as: rule.link_address.clone() } },
         carriage: if kernel { Carriage::Kernel } else { Carriage::RelaySocket },
         replies,
         limits,
@@ -868,6 +885,30 @@ allow = [
             assert_eq!(f.accept, want, "{}", f.name);
         }
         assert!(m.flow(&name).unwrap().describe().ends_with("; accepted: routed_remote"));
+    }
+
+    #[test]
+    fn multicast_rules_are_a_group_destination_and_a_fanout() {
+        let cfg = config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/relay-multicast.toml")).unwrap();
+        let m = from_config(&cfg);
+        assert_eq!(names(&m), ["relay-udp-link-40400", "relay-udp-40500"]);
+        let g = &m.flows[0];
+        assert_eq!(g.from, Source::Link { addresses: vec!["192.0.2.10".into()], port: 40400, at: "239.1.2.3".into() });
+        assert_eq!(
+            g.to,
+            vec![Destination::Peer {
+                addresses: vec!["203.0.113.20".into(), "203.0.113.21".into()],
+                port: 40400,
+                transport: "mesh".into()
+            }]
+        );
+        assert_eq!(g.transform, Transform::Fanout);
+        assert!(!g.replies);
+        let t = &m.flows[1];
+        assert_eq!(t.from, Source::Peer { address: "203.0.113.20".into(), port: 40500, transport: "mesh".into() });
+        assert_eq!(t.to, vec![Destination::LinkGroup { group: "239.1.2.5".into(), port: 40500, ttl: 1 }]);
+        assert_eq!(t.transform, Transform::Relay { appear_as: None });
+        assert!(!t.replies);
     }
 
     #[test]

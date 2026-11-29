@@ -226,7 +226,7 @@ the table. Where the schema 1 tables cannot say something, schema 2 refuses it i
 | Every recording shares one ring (directory, files, file_mb) and one filter | `[tap.record]` declares one |
 | `carry = "kernel"` on every rule the kernel path can carry, or on none; `accept = ["kernel_path_bypasses_netfilter"]` on all of them or none | `kernel_path` is relay-wide |
 | `[link]` with any relay flow, a lane's included | the relay still requires it (#33) |
-| A relay rule from the link, a TCP rule and a lane always take replies | as their schema 1 tables do |
+| A relay rule from the link, a TCP rule and a lane always take replies; a flow from a group on the link (`from.group`, `to.peer` a list) takes none and says `replies = false` | as their schema 1 tables do |
 
 ## How the old tables stay accepted
 

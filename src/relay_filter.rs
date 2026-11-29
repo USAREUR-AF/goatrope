@@ -7,8 +7,9 @@
 //! rules name. An nftables table of its own, `inet goatrope_relay`, on the input hook:
 //!
 //! - from `link_interface`: replies to flows the machine started (conntrack established or
-//!   related), the link-to-remote rules' (protocol, port) pairs at the address each listens on,
-//!   and IPv6 neighbor discovery when the link address is IPv6. Everything else is dropped and
+//!   related), the link-to-remote rules' (protocol, port) pairs at the address each listens on
+//!   (a group rule's is its group, with IGMP from the link so the membership is kept), and IPv6
+//!   neighbor discovery when the link address is IPv6. Everything else is dropped and
 //!   counted (`link_dropped`): the machine's own services do not answer the link.
 //! - from any other interface but loopback: nothing addressed to the link or proxy addresses
 //!   (`elsewhere_dropped`), so another network cannot reach them either.
@@ -70,8 +71,13 @@ pub fn ruleset(r: &Relay) -> String {
     }
     // (address, protocol) -> ports, in declaration order
     let mut pairs: Vec<(String, String, Vec<u16>)> = Vec::new();
+    if r.rules.iter().any(|x| !x.group.is_empty()) {
+        // IGMP queries from the link: without them a snooping switch stops sending the joined group
+        link.push("\t\tip protocol igmp accept".into());
+    }
     for rule in r.rules.iter().filter(|x| x.link_initiated()) {
-        let a = rule.link_address.clone().unwrap_or_else(|| own.to_string());
+        // a group rule listens on its group, the others on the link (or proxy) address
+        let a = if !rule.group.is_empty() { rule.group.clone() } else { rule.link_address.clone().unwrap_or_else(|| own.to_string()) };
         match pairs.iter_mut().find(|(pa, pp, _)| *pa == a && *pp == rule.protocol) {
             Some((_, _, ports)) => ports.push(rule.listen_port),
             None => pairs.push((a, rule.protocol.clone(), vec![rule.listen_port])),
@@ -380,6 +386,14 @@ allow = [
         assert!(s.contains("iifname \"r0\" jump link"));
         assert!(s.contains("ip daddr { 192.0.2.50 } counter name \"elsewhere_dropped\" drop"));
         assert!(s.trim_end().ends_with('}'));
+        assert!(!s.contains("igmp"));
+        let g = text.replace(
+            "protocol = \"udp\", remote = \"198.51.100.5\", listen_port = 7101,",
+            "protocol = \"udp\", group = \"239.1.2.3\", remote = \"198.51.100.5\", listen_port = 7101,",
+        );
+        let s = ruleset(crate::config::parse(&g, "x.toml").unwrap().relay.as_ref().unwrap());
+        assert!(s.contains("ip daddr 239.1.2.3 udp dport { 7101 } accept"), "{s}");
+        assert!(s.contains("ip protocol igmp accept"));
     }
 
     #[test]
