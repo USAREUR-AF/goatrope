@@ -3,8 +3,8 @@
 # Build, sign and publish a release on a tag goatrope-v<version>.
 #
 # The release is exactly three files:
-#   goatrope-<version>.tar.gz   the code is Python 3 standard library only, so one archive serves
-#                               arm64 and amd64
+#   goatrope-<version>.tar.gz   both static binaries (x86_64 and aarch64) and bin/goatrope, which
+#                               runs the one for the machine, so one archive serves arm64 and amd64
 #   SHA256SUMS                  the archive's SHA-256
 #   SHA256SUMS.cosign-bundle    the keyless signature over SHA256SUMS by this workflow at the tag,
 #                               in cosign's legacy bundle format
