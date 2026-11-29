@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Performance of the data paths
 
-Status: measured in network namespaces on one machine; no hardware link and no real mesh
-measured. The numbers come from the `bench` phase of `tests/netns/test_tap.py`, which
+Status: measured in network namespaces on one machine; no hardware link. Numbers across a real
+NetBird mesh are in [mesh-validation.md](mesh-validation.md). The numbers come from the `bench` phase of `tests/netns/test_tap.py`, which
 records them and passes or fails nothing.
 
 ## Results
