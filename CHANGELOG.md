@@ -28,7 +28,8 @@
 - tests/mesh: every phase on two machines joined by a real NetBird mesh (`tests/mesh/lab.sh`: two
   KVM machines and a self-hosted NetBird 0.70.4, `wt0` MTU 1,280, P2P), on main at d490104, 129 of
   129 results: relay 7, relay-tcp 5, proxy 8, service 8, mirror 17 (encap gre) and 17 (encap
-  udp), l2 15 and 15, policy 3, policy-mirror 9 and 9, policy-lane 6 and 6, kernel 4. Under a
+  udp), l2 15 and 15, policy 3, policy-mirror 9 and 9, policy-lane 6 and 6, kernel 4; and
+  multicast 7 on main at e2af877. Under a
   NetBird policy of UDP and TCP only, encap gre carries 0 of 50 mirrored frames and 0 of 10 lane
   pings, and encap udp 50 of 50 and 10 of 10 (docs/mesh-validation.md).
 - relay: why it refused (exit 2) or stopped (exit 1) is written to `relay.health` before it exits;

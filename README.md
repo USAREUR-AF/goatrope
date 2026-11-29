@@ -45,7 +45,7 @@ The relay's parts, and the data paths under them, each with its status on `main`
 | Batched UDP forwarding | a rule's `receive_buffer_kb` (default 8,192) | built ([ADR 0006](docs/adr/0006-data-path.md)) |
 | UDP forwarding inside the kernel (a tc program), opt-in; netfilter does not see its datagrams | `kernel_path = true`, and `kernel_path_bypasses_netfilter = true` where netfilter has rules for these interfaces | built (ADR 0006) |
 | Conversion in the send process, with the goat-transformers engine linked in | `convert` in a `[[send]]`, with `packs_sha256` | built (ADR 0006) |
-| Every phase on two machines joined by a real NetBird mesh | `tests/mesh/lab.sh` | run on main for every built module but multicast: 129 of 129 results, encap gre and udp, the kernel path included ([mesh-validation.md](docs/mesh-validation.md)) |
+| Every phase on two machines joined by a real NetBird mesh | `tests/mesh/lab.sh` | run on main for every built module: 136 of 136 results, encap gre and udp, the kernel path and multicast included ([mesh-validation.md](docs/mesh-validation.md)) |
 
 Measured in network namespaces on one shared workstation ([performance.md](docs/performance.md)):
 the relay forwards 77,000 to 218,000 datagrams of 64 bytes a second over WireGuard with under
