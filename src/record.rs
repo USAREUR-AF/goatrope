@@ -528,6 +528,117 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A bridge that records what the recorder did to it, and whether a ring file existed when
+    /// it went up.
+    struct Seen {
+        dir: PathBuf,
+        events: Vec<String>,
+    }
+    impl Bridge for Seen {
+        fn up(&mut self) {
+            let files = ring_files(&self.dir, "tp0").map(|v| v.len()).unwrap_or(0);
+            self.events.push(format!("up with {files} file(s)"));
+        }
+        fn down(&mut self) {
+            self.events.push("down".into());
+        }
+    }
+
+    fn feed(msgs: Vec<Msg>) -> mpsc::Receiver<Msg> {
+        let (tx, rx) = mpsc::sync_channel(64);
+        for m in msgs {
+            tx.send(m).unwrap();
+        }
+        rx
+    }
+
+    #[test]
+    fn inline_the_bridge_goes_up_only_once_the_ring_is_open_and_tcpdump_listens() {
+        let d = tmp();
+        let mut b = Seen { dir: d.clone(), events: vec![] };
+        let rx = feed(vec![Msg::Listening, Msg::Header(Header::ethernet()), Msg::Frame(frame(1, 60)), Msg::End]);
+        let failed = drive(&rx, &d, "tp0", 3, 100_000, &mut b);
+        assert!(!failed);
+        assert_eq!(b.events, ["down", "up with 1 file(s)", "down"], "lowered first, raised with the ring open, lowered at the end");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_bridge_never_goes_up_before_tcpdump_listens() {
+        let d = tmp();
+        let mut b = Seen { dir: d.clone(), events: vec![] };
+        let rx = feed(vec![Msg::End]);
+        assert!(!drive(&rx, &d, "tp0", 3, 100_000, &mut b));
+        assert_eq!(b.events, ["down", "down"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_ring_that_cannot_open_never_raises_the_bridge() {
+        let d = tmp();
+        let not_a_dir = d.join("file");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let mut b = Seen { dir: d.clone(), events: vec![] };
+        let rx = feed(vec![Msg::Listening, Msg::Header(Header::ethernet()), Msg::End]);
+        assert!(drive(&rx, &not_a_dir, "tp0", 3, 100_000, &mut b), "a failure");
+        assert!(b.events.iter().all(|e| e == "down"), "{:?}", b.events);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_broken_stream_lowers_the_bridge() {
+        let d = tmp();
+        let mut b = Seen { dir: d.clone(), events: vec![] };
+        let rx = feed(vec![Msg::Listening, Msg::Broken("cut".into()), Msg::End]);
+        assert!(drive(&rx, &d, "tp0", 3, 100_000, &mut b));
+        assert_eq!(b.events.last().map(String::as_str), Some("down"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tcpdumps_own_header_replaces_the_provisional_one_before_any_frame() {
+        let d = tmp();
+        let mut r = Ring::open(&d, "tp0", 3, 100_000, Header::ethernet().bytes).unwrap();
+        let mut other = Header::ethernet().bytes;
+        other[16..20].copy_from_slice(&65535u32.to_le_bytes()); // another snapshot length
+        r.set_header(other.clone()).unwrap();
+        r.record(&frame(1, 60)).unwrap();
+        let f = ring_files(&d, "tp0").unwrap().pop().unwrap().1;
+        assert_eq!(&fs::read(&f).unwrap()[..24], &other[..]);
+        assert_eq!(seqs(&f), vec![1]);
+        let mut third = other.clone();
+        third[20] = 101; // another link type, after a frame: refused
+        assert!(r.set_header(third).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_restart_that_finds_a_file_with_no_frame_writes_into_it() {
+        // a crash loop must not prune one earlier file per restart
+        let d = tmp();
+        let mut r = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap();
+        for s in 0..25 {
+            r.record(&frame(s, 100)).unwrap();
+        }
+        r.close().unwrap();
+        let before: Vec<u64> = ring_files(&d, "tp0").unwrap().into_iter().map(|(i, _)| i).collect();
+        let first = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap().current();
+        for _ in 0..5 {
+            assert_eq!(Ring::open(&d, "tp0", 3, 1_000, header()).unwrap().current(), first);
+        }
+        let after: Vec<u64> = ring_files(&d, "tp0").unwrap().into_iter().map(|(i, _)| i).collect();
+        assert_eq!(after, [&before[1..], &[first]].concat());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_numbered_at_the_top_stops_the_ring_and_does_not_wrap() {
+        let d = tmp();
+        fs::write(d.join(format!("tp0.pcap{}", u64::MAX)), [header(), frame(1, 60)].concat()).unwrap();
+        assert!(Ring::open(&d, "tp0", 3, 1_000, header()).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_stream_reader_takes_whole_frames_and_refuses_a_broken_stream() {
         let mut s = header();

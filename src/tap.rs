@@ -1836,6 +1836,16 @@ files = 4
     }
 
     #[test]
+    fn inline_a_recorder_that_ends_in_any_way_lowers_the_bridge() {
+        // ExecStopPost runs after a crash, a SIGKILL or the OOM killer too
+        let u = record_unit(&cfg(INLINE));
+        assert!(u.lines().any(|l| l == format!("ExecStopPost={BIN} record --stopped --config {ETC}/goatrope.toml %i")), "{u}");
+        let listen = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"mirror-port\"\nports = [\"tp0\"]\nmanagement = \"eth0\"\n\
+                      [tap.record]\nports = [\"tp0\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n";
+        assert!(!record_unit(&cfg(listen)).contains("ExecStopPost"), "listen has no bridge");
+    }
+
+    #[test]
     fn inline_the_bridge_stays_down_at_boot_until_the_recorder_listens() {
         let net = bridge_files().into_iter().find(|(p, _)| p.ends_with(".network")).unwrap().1;
         assert!(net.lines().any(|l| l == "ActivationPolicy=manual"), "{net}");
