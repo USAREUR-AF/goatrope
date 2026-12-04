@@ -9,8 +9,9 @@
 //!   It never truncates a file an earlier run wrote, and the oldest files go to keep the
 //!   declared count. Files are ordered by number, never by time: a machine with no real-time
 //!   clock can boot with its clock behind the files it wrote before.
-//! - the file being written is synced to disk every second and when it is closed, so a power
-//!   cut loses at most the last second of the recording.
+//! - the frames goatrope has are synced to disk as soon as it has written them all (one sync for
+//!   every batch that arrived while the last sync ran), so a power cut loses only frames still
+//!   on their way from the kernel.
 //! - a frame is never split between two files: each file is a pcap file of whole frames.
 //!
 //! Inline, the bridge stays down at boot and goes up only when every recording port's capture
@@ -21,12 +22,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::Config;
 
-/// How often the file being written is synced to disk while frames arrive.
-pub const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How long the recorder waits for a frame before it looks at the stream again.
+const IDLE: Duration = Duration::from_millis(250);
 /// A frame larger than this is a corrupt stream, not a frame.
 const MAX_FRAME: usize = 1 << 20;
 
@@ -73,13 +74,12 @@ pub struct Ring {
     cur_index: u64,
     cur_len: u64,
     dirty: bool,
-    last_sync: Instant,
 }
 
 impl Ring {
     /// Start writing: a new file after the highest-numbered one present, then the oldest files
     /// beyond `files` removed. `header` is the pcap file header every file begins with.
-    pub fn open(dir: &Path, port: &str, files: usize, file_bytes: u64, header: Vec<u8>, now: Instant) -> io::Result<Ring> {
+    pub fn open(dir: &Path, port: &str, files: usize, file_bytes: u64, header: Vec<u8>) -> io::Result<Ring> {
         let index = ring_files(dir, port)?.last().map(|(i, _)| i + 1).unwrap_or(0);
         let cur = create(dir, port, index, &header)?;
         let mut ring = Ring {
@@ -92,7 +92,6 @@ impl Ring {
             cur,
             cur_index: index,
             dirty: false,
-            last_sync: now,
         };
         ring.prune()?;
         Ok(ring)
@@ -120,15 +119,13 @@ impl Ring {
         Ok(())
     }
 
-    /// Sync the file being written when it has unsynced frames and the last sync is at least
-    /// [`SYNC_EVERY`] old. True when it synced.
-    pub fn tick(&mut self, now: Instant) -> io::Result<bool> {
-        if !self.dirty || now.saturating_duration_since(self.last_sync) < SYNC_EVERY {
+    /// Sync the file being written when it holds unsynced frames. True when it synced.
+    pub fn sync(&mut self) -> io::Result<bool> {
+        if !self.dirty {
             return Ok(false);
         }
         self.cur.sync_data()?;
         self.dirty = false;
-        self.last_sync = now;
         Ok(true)
     }
 
@@ -320,38 +317,49 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
     let mut ring: Option<Ring> = None;
     let mut failed = false;
     loop {
-        match rx.recv_timeout(SYNC_EVERY / 4) {
-            Ok(Msg::Listening) => crate::tap::recorder_listening(cfg, port),
-            Ok(Msg::Header(h)) => match Ring::open(&dir, port, files, file_bytes, h.bytes, Instant::now()) {
-                Ok(rg) => ring = Some(rg),
-                Err(e) => {
-                    eprintln!("goatrope record: {}: {e}", dir.display());
-                    failed = true;
-                    break;
-                }
-            },
-            Ok(Msg::Frame(f)) => {
-                if let Some(rg) = ring.as_mut() {
-                    if let Err(e) = rg.record(&f) {
-                        eprintln!("goatrope record: writing {}: {e}", dir.display());
+        // one message, then every message already waiting, then one sync for all of them
+        let first = match rx.recv_timeout(IDLE) {
+            Ok(m) => Some(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::End),
+        };
+        let mut end = false;
+        for msg in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match msg {
+                Msg::Listening => crate::tap::recorder_listening(cfg, port),
+                Msg::Header(h) => match Ring::open(&dir, port, files, file_bytes, h.bytes) {
+                    Ok(rg) => ring = Some(rg),
+                    Err(e) => {
+                        eprintln!("goatrope record: {}: {e}", dir.display());
                         failed = true;
-                        break;
+                    }
+                },
+                Msg::Frame(f) => {
+                    if let Some(rg) = ring.as_mut() {
+                        if let Err(e) = rg.record(&f) {
+                            eprintln!("goatrope record: writing {}: {e}", dir.display());
+                            failed = true;
+                        }
                     }
                 }
+                Msg::Broken(m) => {
+                    eprintln!("goatrope record: {m}");
+                    failed = true;
+                }
+                Msg::End => end = true,
             }
-            Ok(Msg::Broken(m)) => {
-                eprintln!("goatrope record: {m}");
-                failed = true;
-            }
-            Ok(Msg::End) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if let Some(rg) = ring.as_mut() {
-            if let Err(e) = rg.tick(Instant::now()) {
-                eprintln!("goatrope record: syncing {}: {e}", dir.display());
-                failed = true;
+            if failed || end {
                 break;
             }
+        }
+        if let Some(rg) = ring.as_mut() {
+            if let Err(e) = rg.sync() {
+                eprintln!("goatrope record: syncing {}: {e}", dir.display());
+                failed = true;
+            }
+        }
+        if failed || end {
+            break;
         }
     }
     crate::tap::recorder_stopped(port);
@@ -421,14 +429,14 @@ mod tests {
     #[test]
     fn a_restart_never_truncates_a_file_an_earlier_run_wrote() {
         let d = tmp();
-        let mut r = Ring::open(&d, "tp0", 4, 10_000, header(), Instant::now()).unwrap();
+        let mut r = Ring::open(&d, "tp0", 4, 10_000, header()).unwrap();
         for s in 0..30 {
             r.record(&frame(s, 100)).unwrap();
         }
         r.close().unwrap();
         let before: Vec<(u64, Vec<u8>)> = ring_files(&d, "tp0").unwrap().into_iter().map(|(i, p)| (i, fs::read(p).unwrap())).collect();
         // the restart after a power cut
-        let r = Ring::open(&d, "tp0", 4, 10_000, header(), Instant::now()).unwrap();
+        let r = Ring::open(&d, "tp0", 4, 10_000, header()).unwrap();
         assert_eq!(r.current(), before.last().unwrap().0 + 1);
         for (i, bytes) in &before {
             assert_eq!(&fs::read(d.join(file_name("tp0", *i))).unwrap(), bytes, "file {i} changed by the restart");
@@ -439,7 +447,7 @@ mod tests {
     #[test]
     fn the_ring_keeps_the_declared_number_of_files_the_newest_ones() {
         let d = tmp();
-        let mut r = Ring::open(&d, "tp0", 3, 1_000, header(), Instant::now()).unwrap();
+        let mut r = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap();
         for s in 0..200 {
             r.record(&frame(s, 100)).unwrap();
         }
@@ -460,12 +468,12 @@ mod tests {
     #[test]
     fn a_restart_keeps_the_newest_files_of_the_earlier_run_within_the_count() {
         let d = tmp();
-        let mut r = Ring::open(&d, "tp0", 3, 1_000, header(), Instant::now()).unwrap();
+        let mut r = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap();
         for s in 0..50 {
             r.record(&frame(s, 100)).unwrap();
         }
         r.close().unwrap();
-        let r = Ring::open(&d, "tp0", 3, 1_000, header(), Instant::now()).unwrap();
+        let r = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap();
         let have = ring_files(&d, "tp0").unwrap();
         assert_eq!(have.len(), 3);
         // the two files before the new one hold the end of the earlier run
@@ -477,7 +485,7 @@ mod tests {
     #[test]
     fn a_frame_is_never_split_and_every_file_is_a_pcap_file() {
         let d = tmp();
-        let mut r = Ring::open(&d, "tp0", 50, 1_000, header(), Instant::now()).unwrap();
+        let mut r = Ring::open(&d, "tp0", 50, 1_000, header()).unwrap();
         for s in 0..40 {
             r.record(&frame(s, 300)).unwrap();
         }
@@ -499,7 +507,7 @@ mod tests {
         }
         fs::write(d.join("tp1.pcap0"), header()).unwrap();
         fs::write(d.join("tp0.pcap.notes"), b"x").unwrap();
-        let r = Ring::open(&d, "tp0", 3, 1_000, header(), Instant::now()).unwrap();
+        let r = Ring::open(&d, "tp0", 3, 1_000, header()).unwrap();
         assert_eq!(r.current(), 3);
         let have: Vec<u64> = ring_files(&d, "tp0").unwrap().into_iter().map(|(i, _)| i).collect();
         assert_eq!(have, vec![1, 2, 3]);
@@ -509,18 +517,14 @@ mod tests {
     }
 
     #[test]
-    fn unsynced_frames_are_synced_once_a_second() {
+    fn written_frames_are_synced_and_nothing_else_is() {
         let d = tmp();
-        let t0 = Instant::now();
-        let mut r = Ring::open(&d, "tp0", 3, 100_000, header(), t0).unwrap();
-        assert!(!r.tick(t0 + Duration::from_secs(5)).unwrap(), "nothing to sync");
+        let mut r = Ring::open(&d, "tp0", 3, 100_000, header()).unwrap();
+        assert!(!r.sync().unwrap(), "nothing to sync");
         r.record(&frame(1, 60)).unwrap();
-        assert!(!r.tick(t0 + Duration::from_millis(900)).unwrap());
-        assert!(r.tick(t0 + Duration::from_millis(1000)).unwrap());
-        assert!(!r.tick(t0 + Duration::from_millis(1100)).unwrap(), "nothing new since the sync");
         r.record(&frame(2, 60)).unwrap();
-        assert!(!r.tick(t0 + Duration::from_millis(1900)).unwrap());
-        assert!(r.tick(t0 + Duration::from_millis(2000)).unwrap());
+        assert!(r.sync().unwrap());
+        assert!(!r.sync().unwrap(), "nothing new since the sync");
         let _ = fs::remove_dir_all(&d);
     }
 

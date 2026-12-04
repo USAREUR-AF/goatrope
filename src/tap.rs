@@ -292,7 +292,7 @@ pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
 }
 
 /// tcpdump captures and `goatrope record` writes the ring (src/record.rs): a restart never
-/// truncates a file an earlier run wrote, and the file being written is synced every second.
+/// truncates a file an earlier run wrote, and frames are synced to disk as they arrive.
 fn record_unit(cfg: &Config) -> String {
     let r = &tap_of(cfg).record;
     format!(
