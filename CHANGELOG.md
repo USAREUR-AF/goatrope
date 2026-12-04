@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- tap: a power cut no longer costs the recording made before it (ADR 0008). tcpdump captures
+  and hands each frame to `goatrope record`, which writes the ring: a start, after a power cut
+  too, opens a new file numbered after the highest one present (`<port>.pcap00000123`) and
+  removes the oldest beyond `files`. tcpdump's own ring started again at its first file on every
+  start and truncated it. Frames are synced to disk as soon as they are written, one sync per
+  batch; tcpdump's writer buffered and never synced. Files named by earlier versions
+  (`<port>.pcap0`...) are part of the ring and go oldest first.
+- tap, inline: the bridge stays down at boot (`ActivationPolicy=manual`) and goatrope raises it
+  once every recording port's capture listens. With `always-up` the bridge forwarded for about
+  5 s after boot before the recorder started, and those frames were never recorded.
+
 ## 0.3.0 (2026-11-29)
 
 - relay: each layer-2 lane is supervised on its own (ADR 0007 step 4, #54). A lane that drifts
