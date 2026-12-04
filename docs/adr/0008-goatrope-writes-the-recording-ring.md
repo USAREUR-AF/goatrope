@@ -25,7 +25,8 @@ to `goatrope record <port>` as it captures it (`-U -w -`), and goatrope writes t
 | Files are ordered by number, never by time | a machine with no real-time clock can boot with its clock behind the files it wrote |
 | Frames are synced to disk as soon as goatrope has written them: one sync for each batch that arrived while the last sync ran | a power cut loses only frames still on their way to disk; tcpdump's own writer buffered up to its buffer size and never synced |
 | A frame is never split between two files | every file stays a pcap file of whole frames |
-| Inline, the bridge's network file says `ActivationPolicy=manual`; goatrope raises the bridge once every recording port's capture listens | with `always-up` the bridge forwarded for seconds at boot before any recorder started |
+| Inline, the bridge's network file says `ActivationPolicy=manual`. `goatrope record` lowers the bridge when it starts and when it ends, and raises it once the ring file is open and tcpdump listens; the unit's `ExecStopPost` (`goatrope record --stopped`) lowers it after a crash or a kill | with `always-up` the bridge forwarded for seconds at boot before any recorder started. Inline is fail-closed: the link forwards only while it is recorded |
+| A start that finds the newest file holding no frame writes into it; a file numbered at the top of the range stops the ring | a recorder restarting in a loop does not push the earlier files out one per restart, and the numbering never wraps to the oldest |
 
 Files an earlier version named (`<port>.pcap0` to `<port>.pcap<files - 1>`) are part of the
 ring: the first start after an upgrade numbers its file after them and removes them oldest

@@ -170,7 +170,7 @@ that listens on the link), lanes `lane-<name>`, sends `send-<name>`.
 | every outgoing frame from an ordinary process dropped (tc egress `matchall drop`, and `check` requires it to be the first filter tc runs: the only one at the lowest pref, on every protocol), ARP off; the port goes up only after the drop is in place. **A process with `CAP_NET_RAW` (root has it) that sends with `PACKET_QDISC_BYPASS` skips this drop** (the tests show it) | n/a | yes |
 | GRO, LRO, TSO and GSO off; Energy-Efficient Ethernet off; declared speed | yes | yes |
 | recording on a port, not the bridge device, as a bounded ring (`files` x `file_mb`) that a restart continues and never truncates, synced as frames arrive | yes | one ring per port |
-| at boot the bridge stays down until the recorder listens, so no frame crosses unrecorded | yes | not applicable |
+| the bridge forwards only while the recorder records: down at boot, up once the ring is open, down when the recorder ends (a crash or a kill too) | yes | not applicable |
 | boot waits for no tap port (`RequiredForOnline=no`; the port service does not block boot) | yes | yes |
 | NetworkManager, where it runs, manages no tap port (`unmanaged-devices+=`, reloaded at install) | yes | yes |
 | hardware watchdog: `RuntimeWatchdogSec=15s`, and a watchdog device present | yes | yes |

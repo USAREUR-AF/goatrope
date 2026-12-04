@@ -30,8 +30,6 @@ const NET: &str = "/etc/systemd/network";
 const UNITS: &str = "/etc/systemd/system";
 const WATCHDOG_DROPIN: &str = "/etc/systemd/system.conf.d/90-goatrope-watchdog.conf";
 const SYSCTL: &str = "/etc/sysctl.d/90-goatrope.conf";
-/// One file per recording port whose capture is listening; /run is empty after every boot.
-const LISTENING: &str = "/run/goatrope/recording";
 const NM: &str = "/etc/NetworkManager/conf.d/90-goatrope.conf";
 const WATCHDOG_SEC: u64 = 15;
 const LLDP_MASK: u32 = 1 << 14; // 01:80:C2:00:00:0E
@@ -303,7 +301,7 @@ Wants=goatrope-ports.service
 
 [Service]
 ExecStart={BIN} record --config {ETC}/goatrope.toml %i
-Restart=always
+{}Restart=always
 RestartSec=3
 
 [Install]
@@ -312,26 +310,31 @@ WantedBy=multi-user.target
         header(&decl()),
         r.files,
         r.file_mb,
+        // inline: after any end of the recorder, a crash or a kill included, the bridge goes down
+        if tap_of(cfg).mode == "inline" {
+            format!("ExecStopPost={BIN} record --stopped --config {ETC}/goatrope.toml %i\n")
+        } else {
+            String::new()
+        },
     )
 }
 
-/// The capture on `port` listens (`goatrope record`). Inline, the bridge goes up when every
-/// recording port listens: until then no frame crosses the link unrecorded.
-pub fn recorder_listening(cfg: &Config, port: &str) {
-    let _ = fs::create_dir_all(LISTENING);
-    let _ = fs::write(format!("{LISTENING}/{port}"), "");
-    let tap = tap_of(cfg);
-    if tap.mode == "inline" && tap.record.ports.iter().all(|p| Path::new(&format!("{LISTENING}/{p}")).exists()) {
-        match crate::nl::set_up(BRIDGE) {
-            Ok(()) => println!("goatrope record: {port} listens; {BRIDGE} is up"),
-            Err(e) => eprintln!("goatrope record: {BRIDGE} could not be raised: {e}"),
-        }
+/// Inline: the bridge forwards. `goatrope record` calls it once the ring file is open and
+/// tcpdump listens.
+pub fn bridge_up() {
+    match crate::nl::set_up(BRIDGE) {
+        Ok(()) => println!("goatrope record: recording; {BRIDGE} is up"),
+        Err(e) => eprintln!("goatrope record: {BRIDGE} could not be raised: {e}"),
     }
 }
 
-/// The capture on `port` ended.
-pub fn recorder_stopped(port: &str) {
-    let _ = fs::remove_file(format!("{LISTENING}/{port}"));
+/// Inline: the bridge stops forwarding, whenever the recorder is not recording.
+pub fn bridge_down() {
+    if let Err(e) = crate::nl::set_down(BRIDGE) {
+        if su::exists(BRIDGE) {
+            eprintln!("goatrope record: {BRIDGE} could not be lowered: {e}");
+        }
+    }
 }
 
 fn watchdog() -> String {

@@ -110,7 +110,8 @@ fn run(verb: &str, rest: &[String]) -> i32 {
         "validate" => (&["--flows"], 0),
         "deploy" => (&["--dry-run"], 0),
         "uninstall" => (&["--purge"], 0),
-        "run-send" | "record" => (&[], 1),
+        "run-send" => (&[], 1),
+        "record" => (&["--stopped"], 1),
         "verify-component" => (&[], 2),
         _ => (&[], 0),
     };
@@ -159,6 +160,7 @@ fn run(verb: &str, rest: &[String]) -> i32 {
             return EXIT_OK;
         }
         "run-send" => return send::run_send(&cfg, &a.pos[0]),
+        "record" if flag("--stopped") => return goatrope::record::stopped(&cfg),
         "record" => return goatrope::record::run(&cfg, &a.pos[0]),
         "verify-component" => return send::verify_component(&cfg, &a.pos[0], &a.pos[1]),
         _ => {}

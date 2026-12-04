@@ -14,11 +14,13 @@
 //!   on their way from the kernel.
 //! - a frame is never split between two files: each file is a pcap file of whole frames.
 //!
-//! Inline, the bridge stays down at boot and goes up only when every recording port's capture
-//! is listening ([`crate::tap::recorder_listening`]), so nothing crosses the link unrecorded.
+//! Inline, the bridge stays down at boot. The recorder lowers it when it starts and whenever it
+//! ends, the unit lowers it after a crash or a kill (`ExecStopPost`), and it goes up only once the
+//! ring file is open and tcpdump listens, so nothing crosses the link unrecorded.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -30,6 +32,10 @@ use crate::config::Config;
 const IDLE: Duration = Duration::from_millis(250);
 /// A frame larger than this is a corrupt stream, not a frame.
 const MAX_FRAME: usize = 1 << 20;
+/// Frames waiting between the stream reader and the ring writer; past this tcpdump waits.
+const QUEUE: usize = 4096;
+/// The length of a pcap file header.
+const HEADER_LEN: u64 = 24;
 
 /// The name of the ring file numbered `index`: `<port>.pcap` and eight or more digits.
 pub fn file_name(port: &str, index: u64) -> String {
@@ -80,8 +86,17 @@ impl Ring {
     /// Start writing: a new file after the highest-numbered one present, then the oldest files
     /// beyond `files` removed. `header` is the pcap file header every file begins with.
     pub fn open(dir: &Path, port: &str, files: usize, file_bytes: u64, header: Vec<u8>) -> io::Result<Ring> {
-        let index = ring_files(dir, port)?.last().map(|(i, _)| i + 1).unwrap_or(0);
-        let cur = create(dir, port, index, &header)?;
+        let have = ring_files(dir, port)?;
+        let (index, cur) = match have.last() {
+            // a file with no frame (a start that ended before its first frame): write into it, so
+            // a crash loop does not push the earlier files out one by one
+            Some((i, path)) if fs::metadata(path)?.len() <= HEADER_LEN => (*i, rewrite(dir, path, &header)?),
+            Some((i, _)) => {
+                let next = i.checked_add(1).ok_or_else(|| bad(format!("{port}: the ring is numbered to its end ({i})")))?;
+                (next, create(dir, port, next, &header)?)
+            }
+            None => (0, create(dir, port, 0, &header)?),
+        };
         let mut ring = Ring {
             dir: dir.to_path_buf(),
             port: port.to_string(),
@@ -102,12 +117,27 @@ impl Ring {
         self.cur_index
     }
 
+    /// tcpdump's own file header, which reaches goatrope with its first frame. It replaces the one
+    /// the file was opened with while the file holds no frame; after that it must be the same.
+    pub fn set_header(&mut self, header: Vec<u8>) -> io::Result<()> {
+        if header == self.header {
+            return Ok(());
+        }
+        if header.len() != self.header.len() || self.cur_len > self.header.len() as u64 {
+            return Err(bad("tcpdump's file header differs from the one the ring file was opened with"));
+        }
+        self.cur.write_all_at(&header, 0)?;
+        self.cur.sync_data()?;
+        self.header = header;
+        Ok(())
+    }
+
     /// Append one frame (its 16-byte record header and its bytes). A frame that would take the
     /// file past its size starts the next file, unless the file holds no frame yet.
     pub fn record(&mut self, frame: &[u8]) -> io::Result<()> {
         if self.cur_len > self.header.len() as u64 && self.cur_len + frame.len() as u64 > self.file_bytes {
             self.cur.sync_data()?;
-            let index = self.cur_index + 1;
+            let index = self.cur_index.checked_add(1).ok_or_else(|| bad("the ring is numbered to its end"))?;
             self.cur = create(&self.dir, &self.port, index, &self.header)?;
             self.cur_index = index;
             self.cur_len = self.header.len() as u64;
@@ -160,6 +190,15 @@ fn create(dir: &Path, port: &str, index: u64, header: &[u8]) -> io::Result<File>
     Ok(f)
 }
 
+/// A ring file with no frame, written again with `header`.
+fn rewrite(dir: &Path, path: &Path, header: &[u8]) -> io::Result<File> {
+    let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
+    f.write_all(header)?;
+    f.sync_data()?;
+    sync_dir(dir)?;
+    Ok(f)
+}
+
 // ---------------------------------------------------------------- the pcap stream from tcpdump
 
 /// The pcap file header of the stream, and the byte order of its numbers.
@@ -167,6 +206,18 @@ fn create(dir: &Path, port: &str, index: u64, header: &[u8]) -> io::Result<File>
 pub struct Header {
     pub bytes: Vec<u8>,
     big_endian: bool,
+}
+
+impl Header {
+    /// The header tcpdump writes for an Ethernet port captured with `-s 0` on a little-endian
+    /// machine. The ring file is opened with it as soon as tcpdump listens; tcpdump's own header
+    /// replaces it before the first frame ([`Ring::set_header`]).
+    pub fn ethernet() -> Header {
+        let mut b = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&262_144u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        Header { bytes: b, big_endian: false }
+    }
 }
 
 /// Read until `buf` is full or the stream ends; the number of bytes read.
@@ -228,12 +279,132 @@ pub fn read_frame(r: &mut impl Read, h: &Header) -> io::Result<Option<Vec<u8>>> 
 
 // ---------------------------------------------------------------- the recorder
 
-enum Msg {
+/// What the stream threads tell the ring writer.
+pub enum Msg {
+    /// tcpdump listens on the port.
     Listening,
     Header(Header),
     Frame(Vec<u8>),
     Broken(String),
     End,
+}
+
+/// The inline bridge, as the recorder sees it. Listen mode has none: both do nothing.
+pub trait Bridge {
+    fn up(&mut self);
+    fn down(&mut self);
+}
+
+/// The bridge `goatrope0` through netlink, inline only.
+struct TapBridge {
+    inline: bool,
+}
+
+impl Bridge for TapBridge {
+    fn up(&mut self) {
+        if self.inline {
+            crate::tap::bridge_up();
+        }
+    }
+    fn down(&mut self) {
+        if self.inline {
+            crate::tap::bridge_down();
+        }
+    }
+}
+
+/// Write the ring from what the stream threads send until the stream ends; true on a failure.
+/// The bridge is lowered first and at the end, and raised only after a batch is synced with the
+/// ring file open and tcpdump listening.
+pub fn drive(rx: &mpsc::Receiver<Msg>, dir: &Path, port: &str, files: usize, file_bytes: u64, bridge: &mut dyn Bridge) -> bool {
+    bridge.down();
+    let mut ring: Option<Ring> = None;
+    let mut listening = false;
+    let mut up = false;
+    let mut failed = false;
+    let mut end = false;
+    let open = |ring: &mut Option<Ring>, header: Vec<u8>| -> bool {
+        match Ring::open(dir, port, files, file_bytes, header) {
+            Ok(rg) => {
+                *ring = Some(rg);
+                true
+            }
+            Err(e) => {
+                eprintln!("goatrope record: {}: {e}", dir.display());
+                false
+            }
+        }
+    };
+    while !failed && !end {
+        // one message, then every message already waiting, then one sync for all of them
+        let first = match rx.recv_timeout(IDLE) {
+            Ok(m) => Some(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::End),
+        };
+        for msg in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match msg {
+                Msg::Listening => {
+                    listening = true;
+                    if ring.is_none() && !open(&mut ring, Header::ethernet().bytes) {
+                        failed = true;
+                    }
+                }
+                Msg::Header(h) => match ring.as_mut() {
+                    Some(rg) => {
+                        if let Err(e) = rg.set_header(h.bytes) {
+                            eprintln!("goatrope record: {e}");
+                            failed = true;
+                        }
+                    }
+                    None => failed = !open(&mut ring, h.bytes),
+                },
+                Msg::Frame(f) => match ring.as_mut() {
+                    Some(rg) => {
+                        if let Err(e) = rg.record(&f) {
+                            eprintln!("goatrope record: writing {}: {e}", dir.display());
+                            failed = true;
+                        }
+                    }
+                    None => failed = true,
+                },
+                Msg::Broken(m) => {
+                    eprintln!("goatrope record: {m}");
+                    failed = true;
+                }
+                Msg::End => end = true,
+            }
+            if failed || end {
+                break;
+            }
+        }
+        if let Some(rg) = ring.as_mut() {
+            if let Err(e) = rg.sync() {
+                eprintln!("goatrope record: syncing {}: {e}", dir.display());
+                failed = true;
+            }
+        }
+        if !failed && !end && !up && listening && ring.is_some() {
+            bridge.up();
+            up = true;
+        }
+    }
+    bridge.down();
+    if let Some(rg) = ring {
+        if let Err(e) = rg.close() {
+            eprintln!("goatrope record: syncing {}: {e}", dir.display());
+            failed = true;
+        }
+    }
+    failed
+}
+
+/// `goatrope record --stopped <port>`: the unit's ExecStopPost, after any end of the recorder
+/// (a crash, a kill and the OOM killer included): inline, the bridge goes down.
+pub fn stopped(cfg: &Config) -> i32 {
+    let inline = cfg.tap.as_ref().is_some_and(|t| t.mode == "inline");
+    TapBridge { inline }.down();
+    0
 }
 
 /// `goatrope record <port>`: run tcpdump on the port and write its ring until tcpdump ends.
@@ -247,6 +418,8 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
         eprintln!("goatrope record: {port} is not one of [tap.record].ports");
         return 2;
     }
+    let mut bridge = TapBridge { inline: tap.mode == "inline" };
+    bridge.down(); // before tcpdump starts: nothing crosses while the recorder is not recording
     let dir = PathBuf::from(&r.directory);
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("goatrope record: {}: {e}", dir.display());
@@ -266,7 +439,7 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
     // the default action.
     crate::sys::ignore_stop_signals();
 
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE);
     let stderr = child.stderr.take().expect("piped");
     let tx_err = tx.clone();
     std::thread::spawn(move || {
@@ -290,7 +463,6 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
             }
             Err(e) => {
                 let _ = tx.send(Msg::Broken(e.to_string()));
-                let _ = tx.send(Msg::End);
                 return;
             }
         };
@@ -305,7 +477,7 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
                 Ok(None) => break,
                 Err(e) => {
                     let _ = tx.send(Msg::Broken(e.to_string()));
-                    break;
+                    return;
                 }
             }
         }
@@ -314,61 +486,8 @@ pub fn run(cfg: &Config, port: &str) -> i32 {
 
     let files = r.files.max(2) as usize;
     let file_bytes = (r.file_mb.max(1) as u64) * 1_000_000;
-    let mut ring: Option<Ring> = None;
-    let mut failed = false;
-    loop {
-        // one message, then every message already waiting, then one sync for all of them
-        let first = match rx.recv_timeout(IDLE) {
-            Ok(m) => Some(m),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::End),
-        };
-        let mut end = false;
-        for msg in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-            match msg {
-                Msg::Listening => crate::tap::recorder_listening(cfg, port),
-                Msg::Header(h) => match Ring::open(&dir, port, files, file_bytes, h.bytes) {
-                    Ok(rg) => ring = Some(rg),
-                    Err(e) => {
-                        eprintln!("goatrope record: {}: {e}", dir.display());
-                        failed = true;
-                    }
-                },
-                Msg::Frame(f) => {
-                    if let Some(rg) = ring.as_mut() {
-                        if let Err(e) = rg.record(&f) {
-                            eprintln!("goatrope record: writing {}: {e}", dir.display());
-                            failed = true;
-                        }
-                    }
-                }
-                Msg::Broken(m) => {
-                    eprintln!("goatrope record: {m}");
-                    failed = true;
-                }
-                Msg::End => end = true,
-            }
-            if failed || end {
-                break;
-            }
-        }
-        if let Some(rg) = ring.as_mut() {
-            if let Err(e) = rg.sync() {
-                eprintln!("goatrope record: syncing {}: {e}", dir.display());
-                failed = true;
-            }
-        }
-        if failed || end {
-            break;
-        }
-    }
-    crate::tap::recorder_stopped(port);
-    if let Some(rg) = ring {
-        if let Err(e) = rg.close() {
-            eprintln!("goatrope record: syncing {}: {e}", dir.display());
-            failed = true;
-        }
-    }
+    let failed = drive(&rx, &dir, port, files, file_bytes, &mut bridge);
+    drop(rx); // a stream thread blocked on a full queue ends
     if failed {
         let _ = child.kill();
     }
@@ -503,7 +622,7 @@ mod tests {
     fn files_tcpdump_named_in_earlier_versions_are_part_of_the_ring() {
         let d = tmp();
         for i in 0..3 {
-            fs::write(d.join(format!("tp0.pcap{i}")), header()).unwrap();
+            fs::write(d.join(format!("tp0.pcap{i}")), [header(), frame(i, 60)].concat()).unwrap();
         }
         fs::write(d.join("tp1.pcap0"), header()).unwrap();
         fs::write(d.join("tp0.pcap.notes"), b"x").unwrap();
@@ -556,7 +675,8 @@ mod tests {
     fn inline_the_bridge_goes_up_only_once_the_ring_is_open_and_tcpdump_listens() {
         let d = tmp();
         let mut b = Seen { dir: d.clone(), events: vec![] };
-        let rx = feed(vec![Msg::Listening, Msg::Header(Header::ethernet()), Msg::Frame(frame(1, 60)), Msg::End]);
+        // the stream ends when the sender is gone, after the bridge went up
+        let rx = feed(vec![Msg::Listening, Msg::Header(Header::ethernet()), Msg::Frame(frame(1, 60))]);
         let failed = drive(&rx, &d, "tp0", 3, 100_000, &mut b);
         assert!(!failed);
         assert_eq!(b.events, ["down", "up with 1 file(s)", "down"], "lowered first, raised with the ring open, lowered at the end");

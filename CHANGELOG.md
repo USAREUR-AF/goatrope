@@ -9,9 +9,11 @@
   start and truncated it. Frames are synced to disk as soon as they are written, one sync per
   batch; tcpdump's writer buffered and never synced. Files named by earlier versions
   (`<port>.pcap0`...) are part of the ring and go oldest first.
-- tap, inline: the bridge stays down at boot (`ActivationPolicy=manual`) and goatrope raises it
-  once every recording port's capture listens. With `always-up` the bridge forwarded for about
-  5 s after boot before the recorder started, and those frames were never recorded.
+- tap, inline: the link forwards only while it is recorded. The bridge stays down at boot
+  (`ActivationPolicy=manual`), goes up once the ring file is open and tcpdump listens, and goes
+  down whenever the recorder ends, after a crash or a kill too (`ExecStopPost=goatrope record
+  --stopped`). With `always-up` the bridge forwarded for about 5 s after boot before the
+  recorder started, and those frames were never recorded.
 
 ## 0.3.0 (2026-11-29)
 
