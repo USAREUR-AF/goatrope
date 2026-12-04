@@ -97,7 +97,17 @@ adapters are plugged into other sockets.
 
 ## Recording rate
 
-The recorder is `tcpdump` writing a ring of files with a kernel buffer of 8 MiB.
+The recorder is `tcpdump` capturing with a kernel buffer of 8 MiB and handing each frame to
+`goatrope record`, which writes the ring of `files` files of `file_mb` MB each
+([ADR 0008](adr/0008-goatrope-writes-the-recording-ring.md)). A start, after a power cut too,
+opens a new file numbered after the highest one present, `<port>.pcap00000123`, and removes
+the oldest files beyond `files`; it never truncates a file an earlier run wrote. Frames are
+synced to disk as soon as goatrope has written them, one sync for each batch that arrived
+while the previous sync ran, so a power cut loses only frames still on their way to disk.
+Inline, the link forwards only while it is recorded: the bridge stays down at boot, goes up
+once the ring file is open and tcpdump listens, and goes down whenever the recorder ends,
+after a crash or a kill too (the unit's `ExecStopPost`). A recorder that cannot record, on a
+full disk for example, keeps the link down.
 Rates a Pi sustains without dropping frames have not been measured with goatrope.
 The status of a recorder is in `systemctl status goatrope-record@<port>`; tcpdump
 reports frames dropped by the kernel when it stops.

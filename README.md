@@ -169,7 +169,8 @@ that listens on the link), lanes `lane-<name>`, sends `send-<name>`.
 | LLDP frames (group address 01:80:C2:00:00:0E) forwarded across the bridge | yes | n/a |
 | every outgoing frame from an ordinary process dropped (tc egress `matchall drop`, and `check` requires it to be the first filter tc runs: the only one at the lowest pref, on every protocol), ARP off; the port goes up only after the drop is in place. **A process with `CAP_NET_RAW` (root has it) that sends with `PACKET_QDISC_BYPASS` skips this drop** (the tests show it) | n/a | yes |
 | GRO, LRO, TSO and GSO off; Energy-Efficient Ethernet off; declared speed | yes | yes |
-| recording on a port, not the bridge device, as a bounded tcpdump ring (`files` x `file_mb`) | yes | one ring per port |
+| recording on a port, not the bridge device, as a bounded ring (`files` x `file_mb`) that a restart continues and never truncates, synced as frames arrive | yes | one ring per port |
+| the bridge forwards only while the recorder records: down at boot, up once the ring is open, down when the recorder ends (a crash or a kill too) | yes | not applicable |
 | boot waits for no tap port (`RequiredForOnline=no`; the port service does not block boot) | yes | yes |
 | NetworkManager, where it runs, manages no tap port (`unmanaged-devices+=`, reloaded at install) | yes | yes |
 | hardware watchdog: `RuntimeWatchdogSec=15s`, and a watchdog device present | yes | yes |
@@ -682,7 +683,8 @@ Pi's timing or its USB adapters. In the VM the uninstall comparison covers, unde
 
 Known limits the tests record: a process with `CAP_NET_RAW` sending with
 `PACKET_QDISC_BYPASS` skips the listen-mode egress drop; stopping a recorder can
-lose up to the last second of frames that tcpdump had not yet written.
+lose the frames still on their way to disk when the power fails; inline, those frames have
+already crossed the link.
 
 Not tested: real hardware (a Raspberry Pi, USB adapters, a passive tap), the Pi's
 own watchdog, forced link speed (veth cannot be forced), recording throughput, and the phases

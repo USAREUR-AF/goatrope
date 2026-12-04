@@ -132,7 +132,8 @@ Name={BRIDGE}
 
 [Link]
 RequiredForOnline=no
-ActivationPolicy=always-up
+# down at boot: goatrope raises it once every recording port's capture listens (goatrope record)
+ActivationPolicy=manual
 
 [Network]
 LinkLocalAddressing=no
@@ -277,27 +278,10 @@ WantedBy=multi-user.target
 
 pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     let r = &tap_of(cfg).record;
-    let mut argv: Vec<String> = [
-        "/usr/bin/tcpdump",
-        "-n",
-        "-i",
-        port,
-        "-s",
-        "0",
-        "-B",
-        "8192",
-        "-C",
-        &r.file_mb.to_string(),
-        "-W",
-        &r.files.to_string(),
-        "-Z",
-        "tcpdump",
-        "-w",
-        &format!("{}/{port}.pcap", r.directory),
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut argv: Vec<String> = ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "-U", "-Z", "tcpdump", "-w", "-"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     if !r.filter.is_empty() {
         argv.push("--".into()); // after "--": a filter is never read as a tcpdump option
         argv.push(r.filter.clone());
@@ -305,14 +289,10 @@ pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     argv
 }
 
+/// tcpdump captures and `goatrope record` writes the ring (src/record.rs): a restart never
+/// truncates a file an earlier run wrote, and frames are synced to disk as they arrive.
 fn record_unit(cfg: &Config) -> String {
     let r = &tap_of(cfg).record;
-    let mut argv = recorder_argv(cfg, "%i");
-    if !r.filter.is_empty() {
-        // the declaration refuses quotes, backslashes and control characters; escape systemd's specifiers
-        let last = argv.len() - 1;
-        argv[last] = format!("'{}'", r.filter.replace('%', "%%").replace('$', "$$"));
-    }
     format!(
         "{}[Unit]
 Description=goatrope: bounded recording ring on %i ({} files of {} MB)
@@ -320,8 +300,8 @@ After=goatrope-ports.service
 Wants=goatrope-ports.service
 
 [Service]
-ExecStart={}
-Restart=always
+ExecStart={BIN} record --config {ETC}/goatrope.toml %i
+{}Restart=always
 RestartSec=3
 
 [Install]
@@ -330,8 +310,31 @@ WantedBy=multi-user.target
         header(&decl()),
         r.files,
         r.file_mb,
-        argv.join(" ")
+        // inline: after any end of the recorder, a crash or a kill included, the bridge goes down
+        if tap_of(cfg).mode == "inline" {
+            format!("ExecStopPost={BIN} record --stopped --config {ETC}/goatrope.toml %i\n")
+        } else {
+            String::new()
+        },
     )
+}
+
+/// Inline: the bridge forwards. `goatrope record` calls it once the ring file is open and
+/// tcpdump listens.
+pub fn bridge_up() {
+    match crate::nl::set_up(BRIDGE) {
+        Ok(()) => println!("goatrope record: recording; {BRIDGE} is up"),
+        Err(e) => eprintln!("goatrope record: {BRIDGE} could not be raised: {e}"),
+    }
+}
+
+/// Inline: the bridge stops forwarding, whenever the recorder is not recording.
+pub fn bridge_down() {
+    if let Err(e) = crate::nl::set_down(BRIDGE) {
+        if su::exists(BRIDGE) {
+            eprintln!("goatrope record: {BRIDGE} could not be lowered: {e}");
+        }
+    }
 }
 
 fn watchdog() -> String {
@@ -1793,5 +1796,62 @@ fn status_tap(tap: &Tap) {
             size as f64 / 1e6,
             pystr(&filter)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INLINE: &str = r#"schema = 1
+[tap]
+mode = "inline"
+ports = ["tp0", "tp1"]
+management = "eth0"
+[tap.record]
+ports = ["tp0"]
+filter = "not port 22"
+file_mb = 5
+files = 4
+"#;
+
+    fn cfg(text: &str) -> Config {
+        crate::config::parse(text, "x.toml").unwrap()
+    }
+
+    #[test]
+    fn tcpdump_hands_each_frame_to_goatrope_and_keeps_no_ring_of_its_own() {
+        // tcpdump's own ring (-C, -W) starts again at its first file on every start, so a restart
+        // after a power cut truncated the recording made before it.
+        let argv = recorder_argv(&cfg(INLINE), "tp0");
+        assert!(!argv.iter().any(|a| a == "-C" || a == "-W"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "-U"), "packet-buffered: {argv:?}");
+        let w = argv.iter().position(|a| a == "-w").expect("-w");
+        assert_eq!(argv[w + 1], "-", "the stream goes to goatrope: {argv:?}");
+        assert_eq!(&argv[argv.len() - 2..], ["--", "not port 22"]);
+    }
+
+    #[test]
+    fn the_record_unit_runs_goatrope_record() {
+        let u = record_unit(&cfg(INLINE));
+        let exec = u.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        assert_eq!(exec, format!("ExecStart={BIN} record --config {ETC}/goatrope.toml %i"));
+    }
+
+    #[test]
+    fn inline_a_recorder_that_ends_in_any_way_lowers_the_bridge() {
+        // ExecStopPost runs after a crash, a SIGKILL or the OOM killer too
+        let u = record_unit(&cfg(INLINE));
+        assert!(u.lines().any(|l| l == format!("ExecStopPost={BIN} record --stopped --config {ETC}/goatrope.toml %i")), "{u}");
+        let listen = "schema = 1\n[tap]\nmode = \"listen\"\nsource = \"mirror-port\"\nports = [\"tp0\"]\nmanagement = \"eth0\"\n\
+                      [tap.record]\nports = [\"tp0\"]\nfilter = \"\"\nfile_mb = 5\nfiles = 4\n";
+        assert!(!record_unit(&cfg(listen)).contains("ExecStopPost"), "listen has no bridge");
+    }
+
+    #[test]
+    fn inline_the_bridge_stays_down_at_boot_until_the_recorder_listens() {
+        let net = bridge_files().into_iter().find(|(p, _)| p.ends_with(".network")).unwrap().1;
+        assert!(net.lines().any(|l| l == "ActivationPolicy=manual"), "{net}");
+        assert!(!net.contains("always-up"), "{net}");
     }
 }
