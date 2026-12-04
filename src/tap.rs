@@ -1795,3 +1795,50 @@ fn status_tap(tap: &Tap) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INLINE: &str = r#"schema = 1
+[tap]
+mode = "inline"
+ports = ["tp0", "tp1"]
+management = "eth0"
+[tap.record]
+ports = ["tp0"]
+filter = "not port 22"
+file_mb = 5
+files = 4
+"#;
+
+    fn cfg(text: &str) -> Config {
+        crate::config::parse(text, "x.toml").unwrap()
+    }
+
+    #[test]
+    fn tcpdump_hands_each_frame_to_goatrope_and_keeps_no_ring_of_its_own() {
+        // tcpdump's own ring (-C, -W) starts again at its first file on every start, so a restart
+        // after a power cut truncated the recording made before it.
+        let argv = recorder_argv(&cfg(INLINE), "tp0");
+        assert!(!argv.iter().any(|a| a == "-C" || a == "-W"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "-U"), "packet-buffered: {argv:?}");
+        let w = argv.iter().position(|a| a == "-w").expect("-w");
+        assert_eq!(argv[w + 1], "-", "the stream goes to goatrope: {argv:?}");
+        assert_eq!(&argv[argv.len() - 2..], ["--", "not port 22"]);
+    }
+
+    #[test]
+    fn the_record_unit_runs_goatrope_record() {
+        let u = record_unit(&cfg(INLINE));
+        let exec = u.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        assert_eq!(exec, format!("ExecStart={BIN} record --config {ETC}/goatrope.toml %i"));
+    }
+
+    #[test]
+    fn inline_the_bridge_stays_down_at_boot_until_the_recorder_listens() {
+        let net = bridge_files().into_iter().find(|(p, _)| p.ends_with(".network")).unwrap().1;
+        assert!(net.lines().any(|l| l == "ActivationPolicy=manual"), "{net}");
+        assert!(!net.contains("always-up"), "{net}");
+    }
+}
