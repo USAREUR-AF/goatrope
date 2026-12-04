@@ -83,6 +83,18 @@ pub fn catch_stop_signals() {
     }
 }
 
+/// SIGTERM, SIGINT and SIGHUP are ignored from here on. `goatrope record` sets this after it
+/// starts tcpdump: a stop ends tcpdump, which closes the stream, and goatrope writes and syncs
+/// what is left before it exits.
+pub fn ignore_stop_signals() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: setting a signal's disposition to SIG_IGN has no preconditions.
+        unsafe {
+            libc::signal(sig, libc::SIG_IGN);
+        }
+    }
+}
+
 pub fn stop_requested() -> bool {
     STOP.load(Ordering::SeqCst)
 }

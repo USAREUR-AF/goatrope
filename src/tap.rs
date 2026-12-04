@@ -30,6 +30,8 @@ const NET: &str = "/etc/systemd/network";
 const UNITS: &str = "/etc/systemd/system";
 const WATCHDOG_DROPIN: &str = "/etc/systemd/system.conf.d/90-goatrope-watchdog.conf";
 const SYSCTL: &str = "/etc/sysctl.d/90-goatrope.conf";
+/// One file per recording port whose capture is listening; /run is empty after every boot.
+const LISTENING: &str = "/run/goatrope/recording";
 const NM: &str = "/etc/NetworkManager/conf.d/90-goatrope.conf";
 const WATCHDOG_SEC: u64 = 15;
 const LLDP_MASK: u32 = 1 << 14; // 01:80:C2:00:00:0E
@@ -132,7 +134,8 @@ Name={BRIDGE}
 
 [Link]
 RequiredForOnline=no
-ActivationPolicy=always-up
+# down at boot: goatrope raises it once every recording port's capture listens (goatrope record)
+ActivationPolicy=manual
 
 [Network]
 LinkLocalAddressing=no
@@ -277,27 +280,10 @@ WantedBy=multi-user.target
 
 pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     let r = &tap_of(cfg).record;
-    let mut argv: Vec<String> = [
-        "/usr/bin/tcpdump",
-        "-n",
-        "-i",
-        port,
-        "-s",
-        "0",
-        "-B",
-        "8192",
-        "-C",
-        &r.file_mb.to_string(),
-        "-W",
-        &r.files.to_string(),
-        "-Z",
-        "tcpdump",
-        "-w",
-        &format!("{}/{port}.pcap", r.directory),
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut argv: Vec<String> = ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "-U", "-Z", "tcpdump", "-w", "-"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     if !r.filter.is_empty() {
         argv.push("--".into()); // after "--": a filter is never read as a tcpdump option
         argv.push(r.filter.clone());
@@ -305,14 +291,10 @@ pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     argv
 }
 
+/// tcpdump captures and `goatrope record` writes the ring (src/record.rs): a restart never
+/// truncates a file an earlier run wrote, and the file being written is synced every second.
 fn record_unit(cfg: &Config) -> String {
     let r = &tap_of(cfg).record;
-    let mut argv = recorder_argv(cfg, "%i");
-    if !r.filter.is_empty() {
-        // the declaration refuses quotes, backslashes and control characters; escape systemd's specifiers
-        let last = argv.len() - 1;
-        argv[last] = format!("'{}'", r.filter.replace('%', "%%").replace('$', "$$"));
-    }
     format!(
         "{}[Unit]
 Description=goatrope: bounded recording ring on %i ({} files of {} MB)
@@ -320,7 +302,7 @@ After=goatrope-ports.service
 Wants=goatrope-ports.service
 
 [Service]
-ExecStart={}
+ExecStart={BIN} record --config {ETC}/goatrope.toml %i
 Restart=always
 RestartSec=3
 
@@ -330,8 +312,26 @@ WantedBy=multi-user.target
         header(&decl()),
         r.files,
         r.file_mb,
-        argv.join(" ")
     )
+}
+
+/// The capture on `port` listens (`goatrope record`). Inline, the bridge goes up when every
+/// recording port listens: until then no frame crosses the link unrecorded.
+pub fn recorder_listening(cfg: &Config, port: &str) {
+    let _ = fs::create_dir_all(LISTENING);
+    let _ = fs::write(format!("{LISTENING}/{port}"), "");
+    let tap = tap_of(cfg);
+    if tap.mode == "inline" && tap.record.ports.iter().all(|p| Path::new(&format!("{LISTENING}/{p}")).exists()) {
+        match crate::nl::set_up(BRIDGE) {
+            Ok(()) => println!("goatrope record: {port} listens; {BRIDGE} is up"),
+            Err(e) => eprintln!("goatrope record: {BRIDGE} could not be raised: {e}"),
+        }
+    }
+}
+
+/// The capture on `port` ended.
+pub fn recorder_stopped(port: &str) {
+    let _ = fs::remove_file(format!("{LISTENING}/{port}"));
 }
 
 fn watchdog() -> String {

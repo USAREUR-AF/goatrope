@@ -18,6 +18,7 @@ pub mod link;
 pub mod mirror;
 pub mod nl;
 pub mod proxy;
+pub mod record;
 pub mod relay;
 pub mod relay_filter;
 pub mod relay_tcp;

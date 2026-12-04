@@ -110,7 +110,7 @@ fn run(verb: &str, rest: &[String]) -> i32 {
         "validate" => (&["--flows"], 0),
         "deploy" => (&["--dry-run"], 0),
         "uninstall" => (&["--purge"], 0),
-        "run-send" => (&[], 1),
+        "run-send" | "record" => (&[], 1),
         "verify-component" => (&[], 2),
         _ => (&[], 0),
     };
@@ -159,6 +159,7 @@ fn run(verb: &str, rest: &[String]) -> i32 {
             return EXIT_OK;
         }
         "run-send" => return send::run_send(&cfg, &a.pos[0]),
+        "record" => return goatrope::record::run(&cfg, &a.pos[0]),
         "verify-component" => return send::verify_component(&cfg, &a.pos[0], &a.pos[1]),
         _ => {}
     }
@@ -445,7 +446,7 @@ fn main() {
             EXIT_OK
         }
         Some(
-            v @ ("validate" | "flows" | "install" | "deploy" | "status" | "check" | "uninstall" | "apply-ports" | "run-send"
+            v @ ("validate" | "flows" | "install" | "deploy" | "status" | "check" | "uninstall" | "apply-ports" | "run-send" | "record"
             | "verify-component"),
         ) => run(v, &args[1..]),
         Some("relay") => relay_cmd(&args[1..]),
