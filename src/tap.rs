@@ -1832,6 +1832,15 @@ files = 4
     }
 
     #[test]
+    fn tcpdump_hands_over_each_frame_as_the_kernel_captures_it() {
+        // without immediate mode libpcap's TPACKET_V3 ring hands frames over in blocks, up to a
+        // second late: a power cut lost the frames an inline tap had forwarded in that second
+        let argv = recorder_argv(&cfg(INLINE), "tp0");
+        let dashdash = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        assert!(argv[..dashdash].iter().any(|a| a == "--immediate-mode"), "{argv:?}");
+    }
+
+    #[test]
     fn the_record_unit_runs_goatrope_record() {
         let u = record_unit(&cfg(INLINE));
         let exec = u.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
