@@ -278,10 +278,12 @@ WantedBy=multi-user.target
 
 pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     let r = &tap_of(cfg).record;
-    let mut argv: Vec<String> = ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "-U", "-Z", "tcpdump", "-w", "-"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    // --immediate-mode: each frame as the kernel captures it, not in blocks up to a second late
+    let mut argv: Vec<String> =
+        ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "--immediate-mode", "-U", "-Z", "tcpdump", "-w", "-"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     if !r.filter.is_empty() {
         argv.push("--".into()); // after "--": a filter is never read as a tcpdump option
         argv.push(r.filter.clone());
