@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- tap: tcpdump runs in immediate mode, so each frame reaches the recorder as the kernel captures
+  it. Without it libpcap handed frames over in blocks up to a second late, and a power cut lost
+  the frames an inline tap had forwarded in that second: 30 frames at 50 per second in a VM
+  power cycle on 0.4.0.
+
 ## 0.4.0 (2026-12-05)
 
 - tap: a power cut no longer costs the recording made before it (ADR 0008). tcpdump captures

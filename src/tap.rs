@@ -278,10 +278,12 @@ WantedBy=multi-user.target
 
 pub fn recorder_argv(cfg: &Config, port: &str) -> Vec<String> {
     let r = &tap_of(cfg).record;
-    let mut argv: Vec<String> = ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "-U", "-Z", "tcpdump", "-w", "-"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    // --immediate-mode: each frame as the kernel captures it, not in blocks up to a second late
+    let mut argv: Vec<String> =
+        ["/usr/bin/tcpdump", "-n", "-i", port, "-s", "0", "-B", "8192", "--immediate-mode", "-U", "-Z", "tcpdump", "-w", "-"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     if !r.filter.is_empty() {
         argv.push("--".into()); // after "--": a filter is never read as a tcpdump option
         argv.push(r.filter.clone());
@@ -1829,6 +1831,15 @@ files = 4
         let w = argv.iter().position(|a| a == "-w").expect("-w");
         assert_eq!(argv[w + 1], "-", "the stream goes to goatrope: {argv:?}");
         assert_eq!(&argv[argv.len() - 2..], ["--", "not port 22"]);
+    }
+
+    #[test]
+    fn tcpdump_hands_over_each_frame_as_the_kernel_captures_it() {
+        // without immediate mode libpcap's TPACKET_V3 ring hands frames over in blocks, up to a
+        // second late: a power cut lost the frames an inline tap had forwarded in that second
+        let argv = recorder_argv(&cfg(INLINE), "tp0");
+        let dashdash = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        assert!(argv[..dashdash].iter().any(|a| a == "--immediate-mode"), "{argv:?}");
     }
 
     #[test]
