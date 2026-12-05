@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-05)
 
 - tap: tcpdump runs in immediate mode, so each frame reaches the recorder as the kernel captures
   it. Without it libpcap handed frames over in blocks up to a second late, and a power cut lost
