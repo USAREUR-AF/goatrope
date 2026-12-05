@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-05)
 
 - tap: a power cut no longer costs the recording made before it (ADR 0008). tcpdump captures
   and hands each frame to `goatrope record`, which writes the ring: a start, after a power cut
