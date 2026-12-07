@@ -762,15 +762,54 @@ fn nm_wait_unmanaged(cfg: &Config) {
 }
 
 /// Wait until networkd has built the declared shape, or give up quietly.
+/// What settle reads of the machine's links: sysfs on a machine, a table in the tests.
+trait Links {
+    fn exists(&self, ifname: &str) -> bool;
+    fn is_up(&self, ifname: &str) -> bool;
+    fn master(&self, ifname: &str) -> Option<String>;
+    /// A bridge port's STP state, as brif/<port>/state holds it ("3" is forwarding).
+    fn port_state(&self, bridge: &str, port: &str) -> Option<String>;
+}
+
+struct Sysfs;
+
+impl Links for Sysfs {
+    fn exists(&self, ifname: &str) -> bool {
+        su::exists(ifname)
+    }
+    fn is_up(&self, ifname: &str) -> bool {
+        su::is_up(ifname)
+    }
+    fn master(&self, ifname: &str) -> Option<String> {
+        su::master(ifname)
+    }
+    fn port_state(&self, bridge: &str, port: &str) -> Option<String> {
+        su::read(&format!("{SYS_NET}/{bridge}/brif/{port}/state"))
+    }
+}
+
+/// Whether the ports are as verify will read them. Listen: every port up. Inline: the bridge
+/// up and every port in it, forwarding (state 3). The bridge goes up only once
+/// `goatrope record` has the ring open and tcpdump listening, after the recorder units start,
+/// and its ports forward only once it is up.
+fn settled(mode: &str, ports: &[String], links: &dyn Links) -> bool {
+    if mode == "listen" {
+        return ports.iter().all(|p| links.is_up(p));
+    }
+    links.exists(BRIDGE)
+        && links.is_up(BRIDGE)
+        && ports.iter().all(|p| links.master(p).as_deref() == Some(BRIDGE) && links.port_state(BRIDGE, p).as_deref() == Some("3"))
+}
+
+/// The longest deploy waits for the ports to settle; verify then reads what is there.
+const SETTLE_SEC: u64 = 30;
+
 fn settle(cfg: &Config) {
     let tap = tap_of(cfg);
-    let end = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < end {
-        if tap.mode == "listen" {
-            if tap.ports.iter().all(|p| su::is_up(p)) {
-                return;
-            }
-        } else if su::exists(BRIDGE) && tap.ports.iter().all(|p| su::master(p).as_deref() == Some(BRIDGE)) {
+    let end = Instant::now() + Duration::from_secs(SETTLE_SEC);
+    while !settled(&tap.mode, &tap.ports, &Sysfs) {
+        if Instant::now() >= end {
+            println!("  warning: the ports did not settle within {SETTLE_SEC} s");
             return;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1819,6 +1858,55 @@ files = 4
 
     fn cfg(text: &str) -> Config {
         crate::config::parse(text, "x.toml").unwrap()
+    }
+
+    /// Links as a table: (name, up, master, brif state).
+    struct Table(Vec<(&'static str, bool, Option<&'static str>, Option<&'static str>)>);
+
+    impl Links for Table {
+        fn exists(&self, ifname: &str) -> bool {
+            self.0.iter().any(|l| l.0 == ifname)
+        }
+        fn is_up(&self, ifname: &str) -> bool {
+            self.0.iter().any(|l| l.0 == ifname && l.1)
+        }
+        fn master(&self, ifname: &str) -> Option<String> {
+            self.0.iter().find(|l| l.0 == ifname).and_then(|l| l.2).map(str::to_string)
+        }
+        fn port_state(&self, bridge: &str, port: &str) -> Option<String> {
+            self.0.iter().find(|l| l.0 == port && l.2 == Some(bridge)).and_then(|l| l.3).map(str::to_string)
+        }
+    }
+
+    fn ports() -> Vec<String> {
+        vec!["tp0".into(), "tp1".into()]
+    }
+
+    #[test]
+    fn inline_is_not_settled_while_the_bridge_is_down_and_its_ports_do_not_forward() {
+        // What deploy read 5 s in, on a VM: both ports in the bridge, the bridge not yet raised
+        // by `goatrope record`, so the ports in state 0. verify then said bridge-up: down and
+        // bridge-port-forwarding: 0, and deploy exited 3.
+        let enslaved =
+            Table(vec![(BRIDGE, false, None, None), ("tp0", true, Some(BRIDGE), Some("0")), ("tp1", true, Some(BRIDGE), Some("0"))]);
+        assert!(!settled("inline", &ports(), &enslaved));
+        let up_not_forwarding =
+            Table(vec![(BRIDGE, true, None, None), ("tp0", true, Some(BRIDGE), Some("3")), ("tp1", true, Some(BRIDGE), Some("1"))]);
+        assert!(!settled("inline", &ports(), &up_not_forwarding));
+        let one_missing = Table(vec![(BRIDGE, true, None, None), ("tp0", true, Some(BRIDGE), Some("3")), ("tp1", true, None, None)]);
+        assert!(!settled("inline", &ports(), &one_missing));
+    }
+
+    #[test]
+    fn inline_is_settled_once_the_bridge_is_up_and_every_port_forwards() {
+        let ready = Table(vec![(BRIDGE, true, None, None), ("tp0", true, Some(BRIDGE), Some("3")), ("tp1", true, Some(BRIDGE), Some("3"))]);
+        assert!(settled("inline", &ports(), &ready));
+    }
+
+    #[test]
+    fn listen_is_settled_once_every_port_is_up() {
+        assert!(!settled("listen", &ports(), &Table(vec![("tp0", true, None, None), ("tp1", false, None, None)])));
+        assert!(settled("listen", &ports(), &Table(vec![("tp0", true, None, None), ("tp1", true, None, None)])));
     }
 
     #[test]

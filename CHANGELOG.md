@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- tap, inline: deploy waits, up to 30 s, until the bridge is up and every port in it forwards
+  (state 3) before it verifies. It returned once the ports were in the bridge, before
+  `goatrope record` raised the bridge, so verify read the bridge down and its ports in state 0
+  and deploy exited 3 on a correct machine. Deploy says when the ports did not settle in time.
+
 ## 0.4.1 (2026-12-05)
 
 - tap: tcpdump runs in immediate mode, so each frame reaches the recorder as the kernel captures
