@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-07)
 
 - tap, inline: deploy waits, up to 30 s, until the bridge is up and every port in it forwards
   (state 3) before it verifies. It returned once the ports were in the bridge, before
