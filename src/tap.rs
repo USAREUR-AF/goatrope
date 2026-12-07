@@ -788,23 +788,28 @@ impl Links for Sysfs {
     }
 }
 
-/// Whether the ports are as verify will read them. Listen: every port up. Inline: every port in
-/// the bridge.
+/// Whether the ports are as verify will read them. Listen: every port up. Inline: the bridge
+/// up and every port in it, forwarding (state 3). The bridge goes up only once
+/// `goatrope record` has the ring open and tcpdump listening, after the recorder units start,
+/// and its ports forward only once it is up.
 fn settled(mode: &str, ports: &[String], links: &dyn Links) -> bool {
     if mode == "listen" {
         return ports.iter().all(|p| links.is_up(p));
     }
-    links.exists(BRIDGE) && ports.iter().all(|p| links.master(p).as_deref() == Some(BRIDGE))
+    links.exists(BRIDGE)
+        && links.is_up(BRIDGE)
+        && ports.iter().all(|p| links.master(p).as_deref() == Some(BRIDGE) && links.port_state(BRIDGE, p).as_deref() == Some("3"))
 }
 
 /// The longest deploy waits for the ports to settle; verify then reads what is there.
-const SETTLE_SEC: u64 = 15;
+const SETTLE_SEC: u64 = 30;
 
 fn settle(cfg: &Config) {
     let tap = tap_of(cfg);
     let end = Instant::now() + Duration::from_secs(SETTLE_SEC);
     while !settled(&tap.mode, &tap.ports, &Sysfs) {
         if Instant::now() >= end {
+            println!("  warning: the ports did not settle within {SETTLE_SEC} s");
             return;
         }
         std::thread::sleep(Duration::from_millis(500));
