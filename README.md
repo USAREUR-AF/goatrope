@@ -76,12 +76,11 @@ For a Linux checkout, install Rust with rustup and the `musl-tools` package.
 Run these commands from the repository root.
 
 ```sh
-tools/build-bin.sh
-./bin/goatrope --help
+tools/build-bin.sh && ./bin/goatrope --help
 ```
 
-The second command should print usage information. If you unpacked a
-release, run the same check inside the extracted directory and skip the build.
+After a successful build, the launcher prints usage information. If you
+unpacked a release, run only `./bin/goatrope --help` in the extracted directory.
 
 The [install card](docs/install-card.md) covers the remaining host setup.
 The commands below assume you are in the directory that contains `bin/`.

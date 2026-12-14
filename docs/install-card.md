@@ -55,7 +55,11 @@ goatrope wrote; the declaration and recordings are kept. `sudo goatrope uninstal
 
 ## Verify the release
 
-Use GitHub CLI and Cosign in an empty directory. This example uses
+Use GitHub CLI and Cosign in an empty directory. Some versions of `gh`
+require a login even for public releases. If yours does, confirm you're
+signed in with `gh auth status --hostname github.com` before downloading.
+
+This example uses
 [0.4.2](https://github.com/USAREUR-AF/goatrope/releases/tag/goatrope-v0.4.2).
 The commands verify the signed checksum list and the archive before
 extraction. If any step fails, stop and resolve the error before you continue.
