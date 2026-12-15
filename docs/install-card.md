@@ -59,6 +59,11 @@ Use GitHub CLI and Cosign in an empty directory. Some versions of `gh`
 require a login even for public releases. If yours does, confirm you're
 signed in with `gh auth status --hostname github.com` before downloading.
 
+Run `cosign version` before you verify this legacy bundle. Use Cosign
+2.6.5 or later in the 2.x series, or 3.1.3 or later in the 3.x series.
+[Older versions](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98)
+can skip the certificate identity and issuer checks.
+
 This example uses
 [0.4.2](https://github.com/USAREUR-AF/goatrope/releases/tag/goatrope-v0.4.2).
 The commands verify the signed checksum list and the archive before
