@@ -5434,7 +5434,11 @@ def phase_guide() -> None:
         result(data == b"copy-ok" and sender[0] == "10.99.0.1",
                "guide: the peer receives the selected payload over WireGuard", repr((data, sender)))
         source.sendto(b"wrong-port", ("192.0.2.20", 5001))
-        result(not select.select([peer], [], [], 1)[0], "guide: the peer gets no copy from another port")
+        # The next allowed copy must arrive first, even if the sender stalls.
+        source.sendto(b"copy-after", ("192.0.2.20", 5000))
+        data, sender = peer.recvfrom(1024)
+        result(data == b"copy-after" and sender[0] == "10.99.0.1",
+               "guide: the peer gets no copy from another port", repr((data, sender)))
 
     p = gr("uninstall")
     if p.returncode:
