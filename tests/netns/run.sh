@@ -42,7 +42,7 @@ done
 
 [ "${#versions[@]}" -gt 0 ] || versions=(24.04 26.04)
 # encap = "udp" (Foo-over-UDP) needs the kernel's fou module; a container cannot load modules, so the host does
-lsmod 2>/dev/null | grep -qw fou || modprobe fou 2>/dev/null || sudo -n modprobe fou 2>/dev/null || echo "fou not loaded: the encap udp phases fail" >&2
+lsmod 2>/dev/null | grep -w fou >/dev/null || modprobe fou 2>/dev/null || sudo -n modprobe fou 2>/dev/null || echo "fou not loaded: the encap udp phases fail" >&2
 rc=0
 
 wait_systemd() {
@@ -113,6 +113,11 @@ for v in "${versions[@]}"; do
     engine_packs "$c"
     phase "$c" "$log" listen uninstall send linked-engine send-capture components relay boundary uninstall relay-service relay-recreate relay-routed relay-tcp relay-multicast flows units erspan proxy relay-filter fragments l2 relay-recreate-l2 relay-kernel l2-udp
     docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl" 2>/dev/null || true
+    docker rm -f "$c" >/dev/null
+
+    start "$c" "$v"
+    phase "$c" "$log" guide
+    docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl"
     docker rm -f "$c" >/dev/null
 
     # The remote mirror: a second container is the collector, reached over WireGuard on the Docker network.
