@@ -21,6 +21,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -5384,6 +5385,85 @@ def phase_relay_routed() -> None:
 
 
 PHASES["relay-routed"] = phase_relay_routed
+
+
+def guide_socket(namespace: str, address: str, port: int = 0, device: str = "") -> socket.socket:
+    """A socket stays in the namespace where it was created."""
+    with open("/proc/self/ns/net", "rb") as home, open(f"/run/netns/{namespace}", "rb") as net:
+        try:
+            os.setns(net.fileno())
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        finally:
+            os.setns(home.fileno())
+    s.settimeout(5)
+    if device:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
+    s.bind((address, port))
+    return s
+
+
+def guide_install(text: str, job: str) -> None:
+    write_cfg(text)
+    for args in (["validate", "--config", CFG], ["install", "--config", CFG], ["check"]):
+        p = gr(*args)
+        if p.returncode:
+            raise RuntimeError(f"{job} {args[0]} exited {p.returncode}: {p.stderr} {p.stdout[-500:]}")
+    result(True, f"guide: {job} validates, installs and passes check with the installed declaration")
+
+
+def phase_guide() -> None:
+    """Run the two declarations from the operator guide, with a real WireGuard peer."""
+    import select
+
+    with open(os.path.join(SRC, "docs", "two-jobs.md"), encoding="utf-8") as f:
+        tap, relay = re.findall(r"^```toml\n(.*?)^```$", f.read(), re.M | re.S)
+    topo_relay()
+    sh("sysctl -qw net.ipv6.conf.r0.disable_ipv6=1 net.ipv4.conf.r0.forwarding=0 "
+       "net.ipv4.conf.wg0.forwarding=0 net.ipv6.conf.all.forwarding=0")
+    # Initiate the tunnel from the peer so wg0 knows where to send the copy.
+    sh("ip netns exec remote ping -I wga -c 1 -W 5 10.99.0.1")
+    topo_listen()
+    sh("ip -n feed addr add 192.0.2.10/24 dev f0")
+    sh("ip -n feed neigh replace 192.0.2.20 lladdr 02:00:00:00:00:20 nud permanent dev f0")
+    stand_in_watchdog()
+    guide_install(tap, "copy")
+    wait_packet_sockets("tp0", 2, timeout=15)
+    with guide_socket("remote", "10.99.0.2", 9101) as peer, guide_socket("feed", "192.0.2.10") as source:
+        source.sendto(b"copy-ok", ("192.0.2.20", 5000))
+        data, sender = peer.recvfrom(1024)
+        result(data == b"copy-ok" and sender[0] == "10.99.0.1",
+               "guide: the peer receives the selected payload over WireGuard", repr((data, sender)))
+        source.sendto(b"wrong-port", ("192.0.2.20", 5001))
+        # The next allowed copy must arrive first, even if the sender stalls.
+        source.sendto(b"copy-after", ("192.0.2.20", 5000))
+        data, sender = peer.recvfrom(1024)
+        result(data == b"copy-after" and sender[0] == "10.99.0.1",
+               "guide: the peer gets no copy from another port", repr((data, sender)))
+
+    p = gr("uninstall")
+    if p.returncode:
+        raise RuntimeError(f"guide: uninstall tap: {p.stderr}")
+    guide_install(relay, "relay")
+    endpoint = ("10.99.0.1", 7000)
+    with (guide_socket("linkhost", "192.0.2.2", 7000) as target,
+          guide_socket("remote", "10.99.0.3", device="wgo") as other,
+          guide_socket("remote", "10.99.0.2", device="wga") as peer):
+        peer.sendto(b"relay-ok", endpoint)
+        data, sender = target.recvfrom(1024)
+        result(data == b"relay-ok" and sender[0] == "192.0.2.50",
+               "guide: the target receives the request from the relay", repr((data, sender)))
+        target.sendto(data, sender)
+        result(peer.recvfrom(1024) == (b"relay-ok", endpoint), "guide: the allowed peer receives the reply")
+        other.sendto(b"unlisted", endpoint)
+        end = time.monotonic() + 6
+        while time.monotonic() < end and not flow_record("relay-udp-7000").get("goatrope", {}).get("denied"):
+            time.sleep(0.2)
+        result(flow_record("relay-udp-7000").get("goatrope", {}).get("denied") == 1
+               and not select.select([target], [], [], 0.5)[0],
+               "guide: the relay denies the unlisted peer and the target receives nothing more")
+
+
+PHASES["guide"] = phase_guide
 
 
 if __name__ == "__main__":

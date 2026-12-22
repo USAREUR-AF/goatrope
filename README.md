@@ -5,6 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # goatrope
 
+[Copy UDP payloads to a mesh peer or reach a service on the link](docs/two-jobs.md)
+with two worked examples, from cabling to the first reply.
+
 goatrope takes a copy of the traffic on one network link and records it, sends on the
 datagrams you name, and lets remote machines reach named machines on the link through
 WireGuard. The copy can come from any of these:
@@ -638,6 +641,8 @@ the host's kernel. No hardware is involved. They cover:
 - `networkmanager`, in an image with NetworkManager managing the wired ports:
   install takes the ports from it at once and leaves the management port alone,
   and uninstall gives them back;
+- `guide`: install and check both [operator examples](docs/two-jobs.md), receive the selected
+  payload over WireGuard, get a reply through the relay and verify it denies the other peer;
 - the relay (ADR 0002): default deny, refusals, IP forwarding, send errors;
 - `relay-filter` (#39): the relay machine's own TCP and UDP services do not answer the link at its
   link address or a proxy address, each attempt counted; the link no longer resolves the machine's
