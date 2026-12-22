@@ -71,7 +71,22 @@ link on power loss, or a switch mirror port ([hardware.md](docs/hardware.md)).
 
 ## Install
 
-Short form; the [install card](docs/install-card.md) has every step.
+Start with a [verified release](docs/install-card.md#verify-the-release) or
+build the binary from a checkout. The `bin/goatrope` launcher looks for
+a binary under `bin/` for your architecture.
+
+For a Linux checkout, install Rust with rustup and the `musl-tools` package.
+Run these commands from the repository root.
+
+```sh
+tools/build-bin.sh && ./bin/goatrope --help
+```
+
+After a successful build, the launcher prints usage information. If you
+unpacked a release, run only `./bin/goatrope --help` in the extracted directory.
+
+The [install card](docs/install-card.md) covers the remaining host setup.
+The commands below assume you are in the directory that contains `bin/`.
 
 ```console
 sudo apt-get install -y tcpdump ethtool
