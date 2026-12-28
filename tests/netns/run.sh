@@ -117,7 +117,7 @@ for v in "${versions[@]}"; do
 
     start "$c" "$v"
     phase "$c" "$log" guide
-    docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl"
+    docker exec "$c" cat /root/gt/results.jsonl >> "$out/ubuntu-$v.results.jsonl" 2>/dev/null || true
     docker rm -f "$c" >/dev/null
 
     # The remote mirror: a second container is the collector, reached over WireGuard on the Docker network.

@@ -87,7 +87,7 @@ Keep management on a separate interface. The [relay filter](../README.md#relay) 
 Install the filter tools on the relay host with `sudo apt-get install -y nftables`.
 
 1. Connect `r0` to a normal switch port on the target network. Assign the static address `192.0.2.50/24` to `r0`.
-2. Keep IPv4 and IPv6 forwarding off on both interfaces and in the host defaults. Disable IPv6 on `r0` for this IPv4 example.
+2. Keep IPv4 and IPv6 forwarding off on both interfaces, in the host defaults and globally for IPv6 (`net.ipv6.conf.all.forwarding = 0`). Disable IPv6 on `r0` for this IPv4 example.
    Check that the WireGuard peer on `wg0` has only `10.99.0.2/32` in its allowed IPs.
 3. Save this declaration as `goatrope.toml`. The peer sends to the relay, which contacts `192.0.2.2`.
    The `both` rule permits replies from that target.
